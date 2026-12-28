@@ -1,4 +1,4 @@
-namespace gpuctl
+namespace aictl
 
 @derive(std.Json)
 priv struct Model {
@@ -46,7 +46,7 @@ priv fn probe_result(target: Backend, answer: Result<http.ClientResponse, http.C
     row
 }
 
-priv fn services(a: Args) needs { Host } fails { Problem } {
+priv fn probe_services() -> Vec<Service> needs { Host } fails { Problem } {
     let targets = config()?.services
     targets.push(Backend { name: "comfy", url: endpoint()? })
     let requests: Vec<http.ClientRequest> = []
@@ -54,17 +54,17 @@ priv fn services(a: Args) needs { Host } fails { Problem } {
     let replies = http.Client.execute_all(requests, 3)
     let rows: Vec<Service> = []
     for i in 0..targets.len() { rows.push(probe_result(targets[i], replies[i])?) }
-    if a.op == "services" {
-        if a.json { return print_line(std.json.encode(rows))? }
-        for r in rows { print_line("${r.name}  ${r.state}  ${r.url}")? }
-        return
-    }
+    rows
+}
+
+priv fn service_models(a: Args) needs { Host } fails { Problem } {
+    let rows = probe_services()?
     let models: Vec<ModelRow> = []
     for r in rows {
         for m in r.models { models.push(ModelRow { service: r.name.clone(), model: m.clone() }) }
     }
     if a.json { return print_line(std.json.encode(models))? }
-    if models.is_empty() { return print_line("没有在线后端返回模型，见 gpuctl services")? }
+    if models.is_empty() { return print_line("没有在线后端返回模型，见 aictl service list")? }
     for row in models {
         let suffix = if row.model.loaded == .Some(true) { "  · 已加载" } else { "" }
         print_line("${row.service}  ${row.model.id}$suffix")?
@@ -79,7 +79,7 @@ priv fn diagnose(name: str) -> str needs { Host } fails { Problem } {
     if name == "配置" {
         let path = config_path()
         let args: Vec<str> = ["check-config","--strict"]
-        if env("GPUCTL_CONFIG","") != "" { args.push("-c"); args.push(path.clone()) }
+        if env("AICTL_CONFIG","") != "" { args.push("-c"); args.push(path.clone()) }
         let _ = gpuq(args)?
         return if exists(path) { path } else { "gpuq 默认配置" }
     }
@@ -90,20 +90,27 @@ priv fn diagnose(name: str) -> str needs { Host } fails { Problem } {
     if s.leases.is_empty() && used >= limit { fail problem("$info。检查常驻模型及空闲基线") }
     info
 }
-priv fn doctor(a: Args) -> u8 needs { Host } fails { Problem } {
+priv fn gpu_checks() -> Vec<Check> needs { Host } {
     let rows: Vec<Check> = []
-    let code: u8 = 0
     for name in ["flock","gpuq","配置","调度器"] {
         if name == "配置" && std.sys.which("gpuq",.BinaryOnly).is_none() { break }
         let row = try { Check { name: name.clone(), ok: true, info: diagnose(name)? } } catch {
             e => Check { name: name.clone(), ok: false, info: e.message }
         }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn doctor(a: Args) -> u8 needs { Host } fails { Problem } {
+    let rows = gpu_checks()
+    let code: u8 = 0
+    for row in rows {
         if !row.ok { code = 1 }
         if !a.json {
             let mark = if row.ok { "✓" } else { "×" }
-            print_line("$mark $name  ${row.info}")?
+            print_line("$mark ${row.name}  ${row.info}")?
         }
-        rows.push(move row)
     }
     if a.json { print_line(std.json.encode(rows))? }
     code

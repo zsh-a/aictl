@@ -1,3 +1,51 @@
-namespace gpuctl
-priv fn help() -> str { "gpuctl · 单卡任务调度\n\n  gpuctl status                   显存、运行和等待中的任务\n  gpuctl queue                    排队顺序与等待原因\n  gpuctl services | models        查看后端与模型，不触发加载\n  gpuctl doctor                   检查 gpuq、配置及整卡阈值\n  gpuctl agents install|status|uninstall  管理 Agent 规则和 Skill（见 agents --help）\n\n  gpuctl run [选项] -- 命令 ...   调度一个前台进程，保留原参数与退出码\n  gpuctl submit 工作流.json       提交 ComfyUI API 图，支持 - 从 stdin 读取\n  gpuctl recover [prompt_id]      核对已提交的任务，只回收已结束的租约\n  gpuctl free                     清理空闲 ComfyUI 的显存\n\n选项\n  --profile batch|audio|qwen|h3   仅 run；h3 子进程须使用 GPUCTL_PROMPT_ID\n  --class 名称                    调度优先级，默认 batch，audio/qwen 默认 interactive\n  --vram 4G|all                   前台进程显存预算，默认 all\n  --timeout 秒                    ComfyUI 排队及监控时限，默认 7200\n  --json                          结构化输出（run 透传原命令输出）\n\n示例\n  gpuctl run --vram 6G -- python transcribe.py\n  gpuctl submit workflow-api.json --json" }
-priv fn agents_help() -> str { "gpuctl agents install | status | uninstall\n\n  install     安装或更新本机 Agent 的 GPU 规则和共享 Skill\n  status      检查各 Agent 的规则与 Skill 链接\n  uninstall   移除托管配置，保留其他 Agent 使用的共享 Skill\n\n  --only codex,claude,gemini,opencode   只处理指定 Agent，可在 CLI 安装前预配置\n  --dry-run                             预览安装或卸载，不写入文件\n  --json                                输出结构化结果" }
+namespace aictl
+
+priv fn help(domain: str) -> str {
+    let lines: Vec<str> = match domain {
+        "gpu" => [
+            "aictl gpu status | queue | doctor                 [--json]",
+            "aictl gpu run [选项] -- 命令 ...",
+            "aictl gpu submit 工作流.json [--class 名称] [--timeout 秒] [--json]",
+            "aictl gpu recover [prompt_id] | free              [--json]",
+            "",
+            "  --profile batch|audio|qwen|h3    仅 run；h3 使用 AICTL_PROMPT_ID",
+            "  --class 名称                     audio/qwen 默认 interactive，其他默认 batch",
+            "  --vram 4G|all                    普通前台任务预算，默认整卡",
+            "  --timeout 秒                     H3 排队及监控时限，默认 7200",
+            "  submit -                         从 stdin 读取 API 工作流",
+        ],
+        "agent" => [
+            "aictl agent status | install | uninstall  [--only 名单] [--json]",
+            "  --only codex,claude,gemini,opencode    指定要处理的 Agent",
+            "  --dry-run                              预览安装或卸载",
+        ],
+        "service" => [
+            "aictl service list | models           [--json]",
+            "aictl service start NAME | stop NAME  [--dry-run] [--json]",
+            "  gpuq · audio-cpp · comfyui · seppia",
+        ],
+        "model" => [
+            "aictl model list | disk | doctor            [--json]",
+            "aictl model info ID | why ID                [--json]",
+            "aictl model pull ID | verify ID             [--dry-run] [--json]",
+            "aictl model remove ID | cleanup             [--dry-run | --yes] [--json]",
+            "",
+            "移除和清理默认只预览。模型声明：XDG_CONFIG_HOME/aictl/models.json",
+        ],
+        _ => [
+            "aictl · 本机 AI",
+            "",
+            "  status | doctor             调度、服务、模型和 Agent 概况",
+            "  gpu status | queue          显存与排队原因",
+            "  gpu run [选项] -- 命令      直接占卡的前台进程",
+            "  gpu submit | recover | free ComfyUI 工作流与租约",
+            "  service list | models       服务和在线模型",
+            "  service start | stop        用户服务管理",
+            "  model list | why | disk     本地模型、依赖和空间",
+            "  agent install | status      Agent 规则与 Skill",
+            "",
+            "用 aictl <领域> --help 查看命令。查询支持 --json。",
+        ],
+    }
+    std.text.join(lines,"\n")
+}

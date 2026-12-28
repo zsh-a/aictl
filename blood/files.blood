@@ -1,4 +1,4 @@
-namespace gpuctl
+namespace aictl
 
 @derive(Eq)
 priv struct File { path: str, kind: str = "missing", value: str = "", mode: u32 = 384 }
@@ -36,7 +36,7 @@ priv fn linked(f: File, target: str) -> Plan {
 priv fn markers(text: str) -> u64 {
     let parts = std.text.ascii_lower_str(text).split("<!--")
     let n: u64 = 0
-    for i in 1..parts.len() { if parts[i].trim().starts_with("gpuctl:") { n += 1 } }
+    for i in 1..parts.len() { if parts[i].trim().starts_with("aictl:") { n += 1 } }
     n
 }
 priv fn newline_size(text: str) -> u64 {
@@ -48,8 +48,8 @@ priv fn markdown(f: File, instruction: str) -> Plan {
     let text = f.value.clone()
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
     let rule = instruction.replace("\n",nl)
-    let start = "<!-- gpuctl:start -->"
-    let end = "<!-- gpuctl:end -->"
+    let start = "<!-- aictl:start -->"
+    let end = "<!-- aictl:end -->"
     let block = "$start$nl$rule$nl$end"
     let count = markers(text)
     if count != 0 {
@@ -69,14 +69,7 @@ priv fn markdown(f: File, instruction: str) -> Plan {
         let remove = if i == 0 && after.is_empty() { changed(f,"missing","") } else { changed(f,"file",rest) }
         return Plan { state: if next == text { "ready" } else { "outdated" }, install: changed(f,"file",next), uninstall: remove }
     }
-    let i = text.find(rule) ?? text.len()
-    if i < text.len() {
-        let before = text[0..i]
-        let after = text[i+rule.len()..text.len()]
-        if (i != 0 && !before.ends_with(nl)) || (!after.is_empty() && !after.starts_with(nl)) || after.contains(rule) { return conflict }
-        let suffix = if after.is_empty() { nl.clone() } else { after.clone() }
-        return Plan { state: "legacy", install: changed(f,"file","$before$block$suffix") }
-    }
+    if text.contains(rule) { return conflict }
     for line in text.lines() { if line.trim() == "## GPU" { return conflict } }
     let prefix = if f.kind == "missing" { "" } else { "$text$nl" }
     Plan { state: "missing", install: changed(f,"file","$prefix$block$nl") }
@@ -105,7 +98,7 @@ priv fn replace_file(before: File, after: File) needs { System } fails { Problem
     if after.kind == "missing" { return std.sys.Fs.remove(path) ?? fail problem(err) }
     let dir = std.path.parent(path) ?? fail problem(err)
     std.sys.Fs.make_dir_all(dir) ?? fail problem(err)
-    let temp = if before.kind == "missing" { path.clone() } else { "$path.gpuctl-${uuid()?}" }
+    let temp = if before.kind == "missing" { path.clone() } else { "$path.aictl-${uuid()?}" }
     if after.kind == "link" { std.sys.Fs.symlink(after.value,temp) ?? fail problem(err) }
     else { create_file(temp, after)? }
     if temp != path {

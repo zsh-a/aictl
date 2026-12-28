@@ -1,0 +1,231 @@
+namespace aictl
+
+@derive(std.Json)
+priv struct AudioPaths { models: Vec<AudioPath> }
+@derive(std.Json)
+priv struct AudioPath { id: str = "", path: str = "" }
+
+priv fn service_refs(mut scan: Scan, home: str) needs { System } fails { Problem } {
+    walk(mut scan, "$home/workspace/ComfyUI/models", true)?
+    let xdg = env("XDG_CONFIG_HOME", "$home/.config")
+    let audio = "$xdg/yige-youshu/audio-cpp/server.json"
+    if exists(audio) {
+        let config = std.json.decode<AudioPaths>(read(audio)?) ?? {
+            scan.warnings.push("无法确定 audio.cpp 引用：$audio")
+            AudioPaths { models: [] }
+        }
+        for row in config.models {
+            if row.path == "" { continue }
+            let path = std.sys.Fs.resolve(row.path) ?? row.path.clone()
+            scan.refs.push(Reference { path, owner: "audio-cpp.service: ${row.id}" })
+        }
+    }
+    // Treat launchers as text. Never source or execute them.
+    for file in ["$xdg/systemd/user/seppia.service",
+                 "$xdg/systemd/user/qwen.service","$xdg/systemd/user/comfyui.service",
+                 "$xdg/systemd/user/audio-cpp.service"] {
+        if !exists(file) { continue }
+        let unit = read(file)?
+        scan.scripts.push("$file\n$unit")
+        if !file.ends_with("/seppia.service") && !file.ends_with("/qwen.service") { continue }
+        for line in unit.lines() {
+            let command = line.trim().strip_prefix("ExecStart=") ?? continue
+            let launcher = command.split(" ")[0].replace("%h",home)
+            if !under(launcher, home) { continue }
+            let stat = std.sys.Fs.stat(launcher) ?? continue
+            if stat.kind == .File && stat.len <= 65536 {
+                let script = std.sys.Fs.read_text(launcher) ?? continue
+                scan.scripts.push("$file: $launcher\n$script")
+            }
+        }
+    }
+}
+
+priv fn declared_path(assets: Vec<Asset>, path: str) -> bool {
+    for m in assets { if under(path, m.path) { return true } }
+    false
+}
+priv fn discover(mut inv: Inventory, scan: Scan) fails { Problem } {
+    let root = inv.summary.root.clone()
+    let hub = "$root/huggingface/hub"
+    let paths: Vec<str> = []
+    for dir in scan.dirs {
+        if dir.starts_with("$hub/models--") && (std.path.parent(dir) ?? "") == hub { paths.push(dir.clone()) }
+    }
+    for file in scan.files {
+        if !under(file.path, hub) && weight(file.path) {
+            let path = if shard(file.path) is .Some(group) { shard_path(group,1) } else { file.path.clone() }
+            add_unique(mut paths, path)
+        }
+    }
+    paths.sort()
+    for path in paths {
+        if declared_path(inv.assets, path) { continue }
+        if shard(path) is .Some(group) {
+            if (inv.assets.any { a => shard(a.path).is_some() && a.path.starts_with(group.prefix) && a.path.ends_with(group.suffix) }) { continue }
+        }
+        let relative = path.strip_prefix("$root/") ?? fail problem("模型路径越界")
+        let id = relative.replace("huggingface/hub/models--", "huggingface/")
+        let m = asset_for(root, id, path)?
+        if m.storage == "hub" {
+            let name = std.path.file_name(path) ?? ""
+            m.repo_id = (name.strip_prefix("models--") ?? "").replace("--","/")
+            m.id = "huggingface/${m.repo_id}"
+            m.source = "https://huggingface.co/${m.repo_id}"
+        }
+        register(mut inv, move m)?
+        inv.summary.discovered += 1
+    }
+}
+
+priv fn member(m: Asset, path: str) -> bool { under(path, m.path) || m.shards.contains(path) }
+priv fn collect_shards(mut m: Asset, scan: Scan) {
+    let groups: Vec<str> = []
+    if shard(m.path) is .Some(group) { groups.push(shard_path(group,1)) }
+    for f in scan.files {
+        if !under(f.path, m.path) { continue }
+        if shard(f.path) is .Some(group) { add_unique(mut groups, shard_path(group,1)) }
+    }
+    for link in scan.links {
+        if under(link.path, m.path) {
+            if shard(link.path) is .Some(group) { add_unique(mut groups, shard_path(group,1)) }
+        }
+    }
+    for first in groups {
+        let group = shard(first) ?? continue
+        for n in 1..=group.count {
+            let path = shard_path(group,n)
+            if (scan.files.any { f => f.path == path }) || (scan.links.any { l => l.path == path }) { m.shards.push(path.clone()) }
+            else { m.missing_shards.push(path.clone()) }
+        }
+    }
+    m.shards.sort()
+}
+
+// Token boundaries matter: a base repo and its "-assistant" are separate assets.
+priv fn mentions(script: str, name: str) -> bool {
+    if name == "" { return false }
+    let parts = script.split(name)
+    for i in 1..parts.len() {
+        let tail = parts[i]
+        if tail == "" || tail.starts_with("/") || tail.starts_with("\"") || tail.starts_with("'") ||
+            tail.starts_with(" ") || tail.starts_with("\n") || tail.starts_with("\t") { return true }
+    }
+    false
+}
+
+priv fn dependency_evidence(mut m: Asset, scan: Scan) {
+    for ref in scan.refs {
+        if member(m,ref.path) || under(m.path,ref.path) { add_unique(mut m.required_by, ref.owner) }
+    }
+    let leaf = std.path.file_name(m.path) ?? ""
+    for script in scan.scripts {
+        if mentions(script, m.path) || (leaf.len() >= 5 && mentions(script,leaf)) || mentions(script,m.repo_id) {
+            let file = script.lines()[0].clone()
+            let service = if file.contains("seppia") || file.contains("qwen") { "Qwen/Seppia" } else { "service" }
+            add_unique(mut m.required_by, "$service: $file")
+        }
+    }
+}
+
+priv fn measure(mut m: Asset, scan: Scan) {
+    collect_shards(mut m, scan)
+    let counts: Map<str,u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for f in scan.files {
+        if member(m,f.path) {
+            m.files += 1
+            m.size_bytes += f.bytes
+            let count = counts.lookup(f.key) ?? 0
+            counts.insert(f.key.clone(), count + 1)
+            if f.path.ends_with(".incomplete") { m.state = "incomplete" }
+        }
+    }
+    for f in scan.files {
+        if !counts.contains(f.key) { continue }
+        if !member(m, f.path) { add_unique(mut m.shared_with, f.path) }
+        if !seen.insert(f.key.clone()) { continue }
+        m.allocated_bytes += f.allocated
+        if counts.lookup(f.key) == .Some(f.links) { m.exclusive_bytes += f.allocated }
+        else { m.shared_files += 1 }
+    }
+    if m.storage == "hub" {
+        // Hub 2.x may link a repository blob into the global cache pool.
+        // Attribute these bytes separately; they are never exclusive.
+        let pool: Set<str> = Set.new()
+        let hub = std.path.parent(m.path) ?? ""
+        for link in scan.links {
+            if !under(link.path, m.path) {
+                if under(link.destination, m.path) { m.protection.push("被其他仓库链接") }
+                continue
+            }
+            if under(link.destination, "$hub/blobs") {
+                if pool.insert(link.destination.clone()) {
+                    for f in scan.files {
+                        if f.path == link.destination { m.pool_bytes += f.allocated; break }
+                    }
+                }
+            } else if !under(link.destination, "${m.path}/blobs") {
+                m.protection.push("快照引用仓库外部路径")
+            }
+        }
+        let snapshots = "${m.path}/snapshots"
+        for dir in scan.dirs {
+            if (std.path.parent(dir) ?? "") == snapshots { m.revisions.push(std.path.file_name(dir) ?? "") }
+        }
+        m.revisions.sort()
+        let prefix = "${m.path}/snapshots/"
+        let populated = (scan.links.any { l => l.path.starts_with(prefix) }) ||
+            (scan.files.any { f => f.path.starts_with(prefix) })
+        if !populated && !m.revisions.is_empty() { m.state = "incomplete" }
+        for f in scan.files {
+            if !under(f.path, m.path) { continue }
+            if !under(f.path, snapshots) && !under(f.path, "${m.path}/blobs") &&
+                !under(f.path, "${m.path}/trees") && !under(f.path, "${m.path}/refs") &&
+                !under(f.path, "${m.path}/.no_exist") {
+                add_unique(mut m.protection, "Hub 内有未知文件")
+            }
+        }
+    }
+    if m.files > 0 && m.state == "missing" { m.state = "present" }
+    if !m.missing_shards.is_empty() && m.files > 0 { m.state = "incomplete" }
+    if m.storage == "hub" && m.files > 0 && (m.revisions.is_empty() ||
+        (m.revision != "" && !m.revisions.contains(m.revision))) { m.state = "incomplete" }
+    if m.files == 1 && m.expected_bytes > 0 && m.size_bytes != m.expected_bytes { m.state = "incomplete" }
+    dependency_evidence(mut m, scan)
+}
+
+priv fn inventory() -> Inventory needs { System } fails { Problem } {
+    let home = env("HOME","")
+    if !absolute(home) { fail problem("HOME 需要绝对路径") }
+    let inv = declarations(home)?
+    let root = inv.summary.root.clone()
+    let scan = Scan {}
+    if !exists(root) { scan.warnings.push("模型目录不存在：$root") }
+    for folder in ["audio","comfyui","gguf","huggingface"] { walk(mut scan, "$root/$folder", false)? }
+    service_refs(mut scan, home)?
+    discover(mut inv, scan)?
+    let seen: Set<str> = Set.new()
+    for file in scan.files {
+        inv.summary.files += 1
+        inv.summary.logical_bytes += file.bytes
+        if seen.insert(file.key.clone()) {
+            inv.summary.inodes += 1
+            inv.summary.allocated_bytes += file.allocated
+            if file.links == 1 { inv.summary.exclusive_bytes += file.allocated }
+            else { inv.summary.shared_bytes += file.allocated }
+        }
+    }
+    inv.summary.warnings = scan.warnings.clone()
+    for i in 0..inv.assets.len() {
+        measure(mut inv.assets[i], scan)
+        protect(mut inv.assets[i], scan)
+        let m = inv.assets[i]
+        if m.state == "missing" {
+            inv.summary.missing += 1
+        }
+        if m.state == "incomplete" { inv.summary.incomplete += 1 }
+        inv.summary.reclaimable_bytes += m.reclaimable_bytes
+    }
+    inv
+}

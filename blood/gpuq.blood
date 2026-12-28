@@ -1,4 +1,4 @@
-namespace gpuctl
+namespace aictl
 
 @derive(Copy, std.Json)
 priv struct Vram { used_mib: u64, total_mib: u64 }
@@ -48,12 +48,12 @@ priv fn snapshot() -> Snapshot needs { http.Client, std.sys.Env } fails { Proble
 priv fn report(a: Args) needs { Host } fails { Problem } {
     let (s, raw) = fetch_status()?
     if a.json {
-        if a.op == "status" { return print_line(raw.trim())? }
+        if a.action == "status" { return print_line(raw.trim())? }
         let queue = std.json.Cursor.new(raw).field("queue") ?? fail problem("缺少 gpuq 队列")
         let bytes = queue.raw() ?? fail problem("无法读取 gpuq 队列")
         return print_line(std.text.from_utf8_slice(bytes) ?? fail problem("队列不是 UTF-8"))?
     }
-    if a.op == "status" {
+    if a.action == "status" {
         for card in s.cards {
             let info = if card.vram is .Some(v) {
                 "${v.used_mib} / ${v.total_mib} MiB"
@@ -91,7 +91,7 @@ priv fn gpuq(args: Vec<str>) -> str needs { Host } fails { Problem } {
     }
 }
 priv fn run(a: Args) -> u8 needs { Host } fails { Problem } {
-    if a.command.is_empty() { fail problem("用法：gpuctl run [选项] -- 命令 ...") }
+    if a.command.is_empty() { fail problem("用法：aictl gpu run [选项] -- 命令 ...") }
     if !has(["batch","audio","qwen","h3"],a.profile) { fail problem("未知 profile：${a.profile}") }
     if a.profile == "h3" { return execute(a)? }
     let _ = snapshot()?

@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / 'dist/gpuctl'
+BIN = ROOT / 'dist/aictl'
 GRAPH = '{"1":{"class_type":"Test"}}'
 
 
@@ -41,6 +41,7 @@ class Handler(BaseHTTPRequestHandler):
                             leases=[dict(name=owner, id='L')] if granted else [], queue=[]))
         elif self.path == '/v1/models':
             # The two requests must overlap; no timing threshold on a successful run.
+            s.started = True
             s.probes.wait(timeout=2)
             self.reply({'data': [{'id': 'one', 'loaded': False}, {'id': 'two'}]})
         elif self.path == '/queue':
@@ -93,13 +94,44 @@ esac
         self.addCleanup(s.shutdown)
         port = str(s.server_port)
         self.env = dict(PATH=f'{root}:/usr/bin:/bin', HOME=str(root), GPUQ_API=f'127.0.0.1:{port}',
-                        GPUCTL_COMFY_PORT=port, GPUCTL_CONFIG=str(ROOT / 'config/standalone.toml'))
+                        AICTL_COMFY_PORT=port, AICTL_CONFIG=str(ROOT / 'config/standalone.toml'))
 
     def cli(self, *args, code=0):
-        p = subprocess.run([BIN, *args], input=GRAPH, text=True, capture_output=True,
+        p = subprocess.run([BIN, 'gpu', *args], input=GRAPH, text=True, capture_output=True,
                            env=self.env, timeout=8)
         self.assertEqual(p.returncode, code, (p.stdout, p.stderr))
         return json.loads(p.stdout) if '--json' in args else p.stdout
+
+    def test_service_stop_rechecks_queue_and_uses_user_unit(self):
+        root = self.s.owner.parent
+        control = root / 'systemctl'
+        control.write_text('#!/bin/sh\nprintf "%s " "$@" > "$HOME/called"\n')
+        control.chmod(0o700)
+        def stop(code):
+            p = subprocess.run([ROOT / 'dist/aictl','service','stop','comfyui','--json'],
+                               env=self.env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, code, p.stdout)
+        self.s.owner.write_text('busy')
+        stop(1)
+        self.assertFalse((root / 'called').exists())
+        self.s.owner.unlink()
+        stop(0)
+        self.assertEqual((root / 'called').read_text().strip(),'--user stop comfyui.service')
+
+    def test_seppia_start_uses_only_the_configured_gate(self):
+        cfg = self.s.owner.parent / 'gpuq.toml'
+        cfg.write_text('[[service]]\nname="seppia"\n[service.gate]\nbackend="http://127.0.0.1:1"\n'
+                       f'listen="127.0.0.1:{self.s.server_port}"\n')
+        self.env['AICTL_CONFIG'] = str(cfg)
+        self.s.probes = threading.Barrier(1)
+        self.s.started = False
+        args = [ROOT / 'dist/aictl','service','start','seppia','--json']
+        dry = subprocess.run([*args,'--dry-run'],env=self.env,capture_output=True,text=True,timeout=4)
+        self.assertEqual(dry.returncode,0,dry.stdout)
+        self.assertFalse(self.s.started)
+        actual = subprocess.run(args,env=self.env,capture_output=True,text=True,timeout=4)
+        self.assertEqual(actual.returncode,0,actual.stdout)
+        self.assertTrue(self.s.started)
 
     def test_foreground(self):
         self.assertEqual(self.cli('run', '--profile', 'qwen', '--', 'echo', 'a b', '', code=42),
@@ -127,14 +159,16 @@ esac
         cfg.write_text(''.join(f'[[service]]\nname = "{name}"\n[service.gate]\n'
                                f'backend = "http://127.0.0.1:{self.s.server_port}"\n'
                                for name in names))
-        self.env['GPUCTL_CONFIG'] = str(cfg)
-        self.assertEqual(self.cli('models', '--json'), [
+        self.env['AICTL_CONFIG'] = str(cfg)
+        proc = subprocess.run([BIN, 'service', 'models', '--json'], env=self.env, text=True,
+                              capture_output=True, timeout=8, check=True)
+        self.assertEqual(json.loads(proc.stdout), [
             dict(service=name, **model) for name in names
             for model in [{'id': 'one', 'loaded': False}, {'id': 'two'}]])
 
     def test_invalid_baseline_never_submits(self):
         cfg = self.s.owner.parent / 'bad.toml'
-        self.env['GPUCTL_CONFIG'] = str(cfg)
+        self.env['AICTL_CONFIG'] = str(cfg)
         for invalid in ['0', '-1', '"512"', 'true', '1.5']:
             cfg.write_text(f'[gpu]\nwhole_card_baseline_mib = {invalid}\n')
             self.assertIn('正整数', self.cli('submit', '-', '--json', code=1)['error'])
@@ -185,12 +219,12 @@ esac
             self.assertEqual(self.cli('recover', '--json'), [])
             self.assertEqual(self.s.owner.read_text(), owner)
         for invalid in ('0', '65536', '8188/path', 'localhost'):
-            self.env['GPUCTL_COMFY_PORT'] = invalid
+            self.env['AICTL_COMFY_PORT'] = invalid
             self.assertIn('端口无效', self.cli('recover', '--json', code=1)['error'])
 
     def test_workflow_envelope(self):
         data = dict(prompt=json.loads(GRAPH), client_id='client')
-        p = subprocess.run([BIN, 'submit', '-', '--json'], input=json.dumps(data), text=True,
+        p = subprocess.run([BIN, 'gpu', 'submit', '-', '--json'], input=json.dumps(data), text=True,
                            capture_output=True, env=self.env, timeout=8)
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertEqual(self.s.submitted, dict(data, prompt_id=json.loads(p.stdout)['id']))
@@ -215,7 +249,7 @@ esac
 
     def test_cancel_wait(self):
         self.s.mode = 'waiting'
-        with subprocess.Popen([BIN, 'submit', '-', '--json'], stdin=-1, stdout=-1,
+        with subprocess.Popen([BIN, 'gpu', 'submit', '-', '--json'], stdin=-1, stdout=-1,
                               stderr=-1, env=self.env, text=True) as p:
             p.stdin.write(GRAPH)
             p.stdin.close()
@@ -229,7 +263,7 @@ esac
 
     def test_interrupt_submitter_even_if_child_returns_zero(self):
         script = 'trap "exit 0" INT; echo ready; read input'
-        with subprocess.Popen([BIN, 'run', '--profile', 'h3', '--', '/bin/sh', '-c', script],
+        with subprocess.Popen([BIN, 'gpu', 'run', '--profile', 'h3', '--', '/bin/sh', '-c', script],
                               env=self.env, stdin=-1, stdout=-1, stderr=-1, text=True) as p:
             self.assertTrue(select.select([p.stdout], [], [], 4)[0])
             self.assertEqual(p.stdout.readline().strip(), 'ready')
@@ -252,7 +286,7 @@ esac
 
     def test_bad_inputs(self):
         for data in ['null', '{"nodes":[]}', '{"prompt_id":"old","prompt":' + GRAPH + '}']:
-            p = subprocess.run([BIN, 'submit', '-', '--json'], input=data, text=True,
+            p = subprocess.run([BIN, 'gpu', 'submit', '-', '--json'], input=data, text=True,
                                capture_output=True, env=self.env, timeout=5)
             self.assertEqual(p.returncode, 1)
             self.assertIn('error', json.loads(p.stdout))
@@ -261,7 +295,7 @@ esac
 
     def test_h3(self):
         self.cli('run', '--profile', 'h3', '--', '/bin/sh', '-c',
-                 'test -n "$GPUCTL_PROMPT_ID" && test -n "$GPUCTL_COMFY_URL"')
+                 'test -n "$AICTL_PROMPT_ID" && test -n "$AICTL_COMFY_URL"')
         self.assertFalse(self.s.owner.exists())
 
 

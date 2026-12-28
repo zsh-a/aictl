@@ -1,0 +1,123 @@
+namespace aictl
+
+@derive(std.Json)
+priv struct Unit { name: str, unit: str, state: str, backend: str, url: str }
+
+priv fn units(probes: Vec<Service>) -> Vec<Unit> needs { std.sys.Process } {
+    let rows: Vec<Unit> = []
+    for name in ["gpuq","audio-cpp","seppia","comfyui"] {
+        let unit = "$name.service"
+        let out = command_output(["systemctl","--user","is-active",unit.clone()], 4) ?? { rows.push(Unit { name: name.clone(), unit, state:"unknown", backend:"", url:"" }); continue }
+        let state = out.stdout.trim()
+        let row = Unit { name: name.clone(), unit, state: if state == "" { "unknown" } else { state }, backend:"",url:"" }
+        for p in probes {
+            if p.name == name || (p.name == "comfy" && name == "comfyui") {
+                row.backend = p.state.clone()
+                row.url = p.url.clone()
+            }
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+@derive(std.Json)
+priv struct ServicePlan { action: str, unit: str, dry_run: bool, argv: Vec<str>, gateway: str = "" }
+
+priv fn service_command(a: Args) -> u8 needs { Host } fails { Problem } {
+    let name = a.target.clone()
+    if !has(["gpuq","audio-cpp","seppia","comfyui"],name) { fail problem("未知服务：$name") }
+    let unit = "$name.service"
+    let plan = ServicePlan { action: a.action.clone(), unit: unit.clone(), dry_run: a.dry,
+        argv: ["systemctl","--user",a.action.clone(),unit.clone()] }
+    // Seppia is activated by the scheduler, not by an unscheduled systemctl start.
+    if name == "seppia" && a.action == "start" {
+        let listen = config()?.seppia_gate
+        if !listen.starts_with("127.0.0.1:") || !digits(listen[10..listen.len()]) {
+            fail problem("未配置 Seppia 本地网关")
+        }
+        plan.gateway = "http://$listen/v1/models"
+        plan.argv = []
+    }
+    if !a.dry {
+        if a.action == "stop" {
+            let s = snapshot()?
+            if !s.queue.is_empty() || !s.holds.is_empty() || !s.leases.is_empty() {
+                fail problem("存在运行中或排队的 GPU 任务，拒绝停止服务")
+            }
+            if name == "comfyui" { idle()? }
+        }
+        if plan.gateway != "" {
+            let (status,_) = request(plan.gateway,"",210000)?
+            if status < 200 || status >= 300 { fail problem("Seppia 网关启动失败：HTTP $status") }
+        } else { let _ = checked_command(plan.argv, 210)? }
+    }
+    if a.json { print_line(std.json.encode(plan))? }
+    else {
+        let prefix = if a.dry { "预览" } else { "完成" }
+        let command = if plan.gateway == "" { std.text.join(plan.argv," ") } else { "GET ${plan.gateway}" }
+        print_line("$prefix · $command")?
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct Overview {
+    gpu: Option<Snapshot> = .None, services: Vec<Unit> = [], models: Option<InventorySummary> = .None,
+    agents: Vec<AgentRow> = [], checks: Vec<Check> = [], errors: Vec<str> = [],
+}
+
+priv fn dashboard(a: Args) -> u8 needs { Host } fails { Problem } {
+    if a.action == "models" { service_models(a)?; return 0 }
+    let summary = Overview {}
+    let probes = try { probe_services()? } catch { e => { summary.errors.push(e.message); [] } }
+    summary.services = units(probes)
+    if a.action == "list" && !summary.errors.is_empty() { fail problem(summary.errors[0]) }
+    if a.action == "list" && a.json { print_line(std.json.encode(summary.services))?; return 0 }
+    let code: u8 = 0
+    if a.action != "list" {
+        try { summary.gpu = .Some(snapshot()?) } catch { e => summary.errors.push(e.message) }
+        try { summary.models = .Some(inventory()?.summary) } catch { e => summary.errors.push(e.message) }
+        try {
+            let (rows, _) = agent_plan(Args { domain: "agent", action: "status" })?
+            summary.agents = rows
+        } catch { e => summary.errors.push(e.message) }
+        if a.domain == "doctor" {
+            for row in summary.agents {
+                if row.state == "pending" || row.state == "conflict" { code = 1 }
+            }
+            summary.checks = gpu_checks()
+            let hf = hf_version() ?? "hf unavailable"
+            summary.checks.push(Check { name: "hf", info: hf.clone(), ok: hf == "2.8.0" })
+            for u in summary.services {
+                if u.state == "failed" || u.state == "unknown" || (u.name != "seppia" && u.backend == "offline") {
+                    summary.errors.push("${u.unit} · ${u.state} ${u.backend}")
+                }
+            }
+            for c in summary.checks { if !c.ok { code = 1 } }
+            if summary.models is .Some(m) {
+                if !healthy(m) {
+                    code = 1
+                    summary.errors.push("模型清单有缺失、不完整或引用异常，运行 aictl model doctor")
+                }
+            }
+        }
+        if !summary.errors.is_empty() { code = 1 }
+        if a.json { print_line(std.json.encode(summary))?; return code }
+        if summary.gpu is .Some(s) {
+            let used = try { "${usage(s)?} MiB" } catch { Problem { .. } => "显存未知" }
+            print_line("GPU   $used · 运行 ${s.leases.len()} · 排队 ${s.queue.len()}")?
+        }
+        let agents: Vec<str> = []
+        for r in summary.agents { agents.push("${r.id}: ${r.state}") }
+        if !agents.is_empty() { print_line("Agent ${std.text.join(agents," · ")}")? }
+        if summary.models is .Some(m) { print_line("模型  ${summary_text(m)}")? }
+    }
+    for u in summary.services { print_line("${pad(u.name,12)} ${pad(u.state,11)} ${pad(u.backend,10)} ${u.url}".trim())? }
+    for c in summary.checks {
+        let mark = if c.ok { "✓" } else { "×" }
+        print_line("$mark ${c.name}  ${c.info}")?
+    }
+    for err in summary.errors { print_line("× $err")? }
+    code
+}

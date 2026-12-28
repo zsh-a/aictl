@@ -1,0 +1,135 @@
+namespace aictl
+
+priv fn hex_id(s: str, size: u64) -> bool {
+    if s.len() != size { return false }
+    for i in 0..size { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    std.text.ascii_lower_str(s) == s
+}
+
+priv fn safe_remote(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("-") || path.contains("\\") ||
+        path.contains("\0") || path.contains("..") || path.contains("//") || path.ends_with("/") { return false }
+    std.path.normalize(path) == path && path != "."
+}
+priv fn pinned(m: Asset) -> bool {
+    let repo = m.repo_id.clone()
+    if !safe_remote(repo) || repo.split("/").len() != 2 || !hex_id(m.revision,40) { return false }
+    for c in repo.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+             c == 45 || c == 46 || c == 47 || c == 95) { return false }
+    }
+    true
+}
+
+priv fn protect(mut m: Asset, scan: Scan) {
+    if m.origin != "declared" { m.protection.push("未登记") }
+    if m.keep { m.protection.push("keep") }
+    if !m.references_known && m.required_by.is_empty() { m.protection.push("引用未知") }
+    if !m.required_by.is_empty() { m.protection.push("存在依赖") }
+    if !scan.warnings.is_empty() { m.protection.push("引用扫描不完整") }
+    if m.state != "present" { m.protection.push("资产缺失或不完整") }
+    if m.pool_bytes != 0 { m.protection.push("含 Hub 全局缓存引用") }
+    if m.shared_files != 0 { m.protection.push("含共享硬链接") }
+    if m.storage == "local" {
+        if m.files != 1 || !m.shards.is_empty() || !weight(m.path) || m.path.ends_with(".incomplete") ||
+            scan.dirs.contains(m.path) { m.protection.push("不是独立权重文件") }
+        if !hex_id(m.sha256,64) { m.protection.push("未固定 SHA-256") }
+    } else {
+        if !pinned(m) || m.revisions.len() != 1 || !m.revisions.contains(m.revision) ||
+            !m.path.ends_with("/hub/models--${m.repo_id.replace("/","--")}") {
+            m.protection.push("Hub 版本未唯一固定")
+        }
+        for dir in scan.dirs {
+            if dir.ends_with("/snapshots/${m.revision}") && !under(dir,m.path) {
+                m.protection.push("其他仓库存在同名 revision")
+                break
+            }
+        }
+    }
+    if m.protection.is_empty() { m.reclaimable_bytes = m.exclusive_bytes }
+}
+
+priv fn healthy(s: InventorySummary) -> bool {
+    s.missing == 0 && s.incomplete == 0 && s.warnings.is_empty()
+}
+priv fn summary_text(s: InventorySummary) -> str {
+    "声明 ${s.declared} · 未登记 ${s.discovered} · 缺失 ${s.missing} · 不完整 ${s.incomplete}"
+}
+priv fn gib(n: u64) -> str {
+    if n < 1048576 { return "$n B" }
+    if n < 1073741824 { return "${n / 1048576} MiB" }
+    let whole = n / 1073741824
+    let decimals = (n % 1073741824) * 100 / 1073741824
+    let fraction = if decimals < 10 { "0$decimals" } else { "$decimals" }
+    "$whole.$fraction GiB"
+}
+priv fn show_asset(m: Asset, detail: bool) needs { std.sys.Stdio } fails { Problem } {
+    print_line("${pad(m.state,11)} ${pad(m.origin,11)} ${pad(gib(m.allocated_bytes),13)} ${m.id}")?
+    if !detail { return }
+    print_line("  ${m.storage}  ${m.path}")?
+    if m.source != "" { print_line("  来源  ${m.source}  ${m.revision}")? }
+    if m.filename != "" { print_line("  文件  ${m.filename}")? }
+    if m.sha256 != "" { print_line("  SHA-256  ${m.sha256}")? }
+    for r in m.revisions { print_line("  快照  $r")? }
+    for path in m.shards { print_line("  分片  $path")? }
+    for path in m.missing_shards { print_line("  缺片  $path")? }
+    if m.pool_bytes > 0 { print_line("  Hub 共用池  ${gib(m.pool_bytes)}")? }
+    for shared in m.shared_with { print_line("  硬链接  $shared")? }
+    for dep in m.required_by { print_line("  依赖  $dep")? }
+    let policy = if m.protection.is_empty() { "可申请移除" } else { std.text.join(m.protection," · ") }
+    print_line("  策略  $policy")?
+    print_line("  独占 ${gib(m.exclusive_bytes)} · 共享文件 ${m.shared_files} · 可回收 ${gib(m.reclaimable_bytes)}")?
+}
+
+@derive(std.Json)
+priv struct Audit { summary: InventorySummary, missing: Vec<str> = [], incomplete: Vec<str> = [], unregistered: Vec<str> = [] }
+
+priv fn model_command(a: Args) -> u8 needs { System } fails { Problem } {
+    let inv = inventory()?
+    let s = inv.summary
+    match a.action {
+        "list" => {
+            if a.json { print_line(std.json.encode(inv.assets))? }
+            else {
+                print_line(summary_text(s))?
+                for m in inv.assets { show_asset(m,false)? }
+            }
+        },
+        "disk" => {
+            if a.json { print_line(std.json.encode(s))? }
+            else {
+                print_line("${s.root}  ·  ${s.files} 文件 / ${s.inodes} 个 inode")?
+                print_line("逻辑 ${gib(s.logical_bytes)} · 实占 ${gib(s.allocated_bytes)} · 单链接 ${gib(s.exclusive_bytes)} · 硬链接 ${gib(s.shared_bytes)}")?
+                print_line("策略允许回收 ${gib(s.reclaimable_bytes)}")?
+            }
+        },
+        "doctor" => {
+            let audit = Audit { summary: s.clone() }
+            for m in inv.assets {
+                if m.state == "missing" { audit.missing.push(m.id.clone()) }
+                if m.state == "incomplete" { audit.incomplete.push(m.id.clone()) }
+                if m.origin == "discovered" { audit.unregistered.push(m.id.clone()) }
+            }
+            if a.json { print_line(std.json.encode(audit))? }
+            else {
+                print_line(summary_text(s))?
+                for m in inv.assets {
+                    if m.state != "present" || m.origin == "discovered" { show_asset(m,false)? }
+                }
+                for warning in s.warnings { print_line("× $warning")? }
+            }
+            if !healthy(s) { return 1 }
+        },
+        "info" | "why" => {
+            let m = find_model(inv, a.target)?
+            if a.json { print_line(std.json.encode(m))? } else { show_asset(m,true)? }
+        },
+        _ => return manage_models(a, inv)?,
+    }
+    0
+}
+
+priv fn find_model(inv: Inventory, id: str) -> Asset fails { Problem } {
+    for m in inv.assets { if m.id == id { return m.clone() } }
+    fail problem("未找到模型：$id")
+}

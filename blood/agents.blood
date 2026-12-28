@@ -1,15 +1,15 @@
-namespace gpuctl
+namespace aictl
 
 priv struct Assets { instruction: str, skill: str, text: str }
 priv fn assets() -> Assets needs { System } fails { Problem } {
     let exe = std.sys.Process.self_path() ?? fail problem("无法定位程序")
     let bin = std.path.parent(exe) ?? ""
     let base = std.path.parent(bin) ?? ""
-    let root = env("GPUCTL_ROOT",if bin.ends_with("/bin") { "$base/share/gpuctl" } else { base })
-    if !root.starts_with("/") { fail problem("GPUCTL_ROOT 需要绝对路径") }
-    let err = "未找到 Agent 资源：$root，请将 GPUCTL_ROOT 指向 gpuctl 仓库"
+    let root = env("AICTL_ROOT",if bin.ends_with("/bin") { "$base/share/aictl" } else { base })
+    if !root.starts_with("/") { fail problem("AICTL_ROOT 需要绝对路径") }
+    let err = "未找到 Agent 资源：$root，请将 AICTL_ROOT 指向 aictl 仓库"
     let instruction = std.sys.Fs.resolve("$root/config/instruction.md") ?? fail problem(err)
-    let skill = std.sys.Fs.resolve("$root/skills/gpuctl") ?? fail problem(err)
+    let skill = std.sys.Fs.resolve("$root/skills/aictl") ?? fail problem(err)
     if !exists("$skill/SKILL.md") { fail problem(err) }
     let text = read(instruction)?.trim().replace("\r\n","\n")
     if text == "" || markers(text) > 0 { fail problem("规则内容无效：$instruction") }
@@ -35,16 +35,13 @@ priv fn rule_file(id: str, home: str, claude: str) -> File needs { System } fail
             if f.kind == "missing" || (f.kind == "file" && f.value.trim() == "") { return file_at("$dir/AGENTS.md")? }
             f
         },
-        "claude" => file_at("$claude/rules/gpu.md")?,
+        "claude" => file_at("$claude/rules/aictl.md")?,
         "gemini" => file_at("$home/.gemini/GEMINI.md")?,
         _ => file_at("${configured("XDG_CONFIG_HOME","$home/.config")?}/opencode/AGENTS.md")?,
     }
 }
 priv fn plan_rule(id: str, f: File, src: Assets) -> Plan {
     if id != "claude" { return markdown(f,src.text) }
-    if f.kind == "file" && f.value.trim() == src.text {
-        return Plan { state: "legacy", install: changed(f,"link",src.instruction) }
-    }
     linked(f,src.instruction)
 }
 priv fn schedule(mut changes: Vec<Change>, action: str, f: File, plan: Plan) fails { Problem } {
@@ -78,11 +75,11 @@ priv fn agent_status(rows: Vec<AgentRow>, json: bool) -> u8 needs { System } fai
     code
 }
 priv fn show_edits(a: Args, changes: Vec<Change>) needs { System } fails { Problem } {
-    let edits = Edits { action: a.arg.clone(), dryRun: a.dry }
+    let edits = Edits { action: a.action.clone(), dryRun: a.dry }
     if !a.json {
         let prefix = if a.dry { "预览 · " } else { "" }
         let info = if changes.is_empty() { "无需变更" } else { "${changes.len()} 个文件" }
-        print_line("$prefix${a.arg} · $info")?
+        print_line("$prefix${a.action} · $info")?
     }
     for c in changes {
         let change = if c.after.kind == "missing" { "remove" } else if c.before.kind == "missing" { "create" } else { "update" }
@@ -96,9 +93,9 @@ priv fn show_edits(a: Args, changes: Vec<Change>) needs { System } fails { Probl
     }
     if a.json { print_line(std.json.encode(edits))? }
 }
-priv fn agents(a: Args) -> u8 needs { System } fails { Problem } {
-    let action = a.arg.clone()
-    if !has(["install","status","uninstall"],action) { fail problem(agents_help()) }
+priv fn agent_plan(a: Args) -> (Vec<AgentRow>, Vec<Change>) needs { System } fails { Problem } {
+    let action = a.action.clone()
+    if !has(["install","status","uninstall"],action) { fail problem(help("agent")) }
     if action == "status" && a.dry { fail problem("status 不支持 --dry-run") }
     let ids: Vec<str> = ["codex","claude","gemini","opencode"]
     let names: Vec<str> = ["Codex","Claude Code","Gemini CLI","OpenCode"]
@@ -114,8 +111,8 @@ priv fn agents(a: Args) -> u8 needs { System } fails { Problem } {
     if !home.starts_with("/") { fail problem("HOME 需要绝对路径") }
     let claude = configured("CLAUDE_CONFIG_DIR","$home/.claude")?
     let src = assets()?
-    let shared = file_at("$home/.agents/skills/gpuctl")?
-    let personal = file_at("$claude/skills/gpuctl")?
+    let shared = file_at("$home/.agents/skills/aictl")?
+    let personal = file_at("$claude/skills/aictl")?
     let common = linked(shared,src.skill)
     let private_link = linked(personal,shared.path)
     let changes: Vec<Change> = []
@@ -149,8 +146,13 @@ priv fn agents(a: Args) -> u8 needs { System } fails { Problem } {
             if rule.state != "missing" || (id == "claude" && private_link.state == "ready") { retained = true }
         }
     }
-    if action == "status" { return agent_status(rows,a.json)? }
     if needed || (removing && !retained && common.uninstall.is_some()) { schedule(mut changes,action,shared,common)? }
+    (rows, changes)
+}
+
+priv fn agents(a: Args) -> u8 needs { System } fails { Problem } {
+    let (rows, changes) = agent_plan(a)?
+    if a.action == "status" { return agent_status(rows, a.json)? }
     if !a.dry { apply(changes)? }
     show_edits(a,changes)?
     0

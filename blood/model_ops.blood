@@ -1,0 +1,192 @@
+namespace aictl
+
+@derive(std.Json)
+priv struct Operation {
+    id: str, path: str, storage: str, argv: Vec<str>, reclaimable_bytes: u64 = 0,
+    @std.Json(omit_empty) sha256: str = "",
+}
+@derive(std.Json)
+priv struct PlanResult {
+    action: str, dry_run: bool, operations: Vec<Operation> = [],
+    reclaimable_bytes: u64 = 0, protected: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct HfVersion { version: str }
+priv fn hf_version() -> str needs { std.sys.Process } fails { Problem } {
+    let raw = checked_command(["hf","version","--json"], 10)?
+    let tool = std.json.decode<HfVersion>(raw) ?? fail problem("无法识别 hf 版本")
+    tool.version
+}
+
+priv fn expect_hf() needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    if env("HF_ENDPOINT","https://huggingface.co") != "https://huggingface.co" {
+        fail problem("只支持固定的 huggingface.co 来源")
+    }
+    if hf_version()? != "2.8.0" { fail problem("需要 hf 2.8.0") }
+}
+
+// Reject symlinks at every existing component, including the configured root.
+priv fn check_target(path: str) needs { std.sys.Fs } fails { Problem } {
+    let current = ""
+    for part in path.split("/") {
+        if part == "" { continue }
+        current.push("/"); current.push(part)
+        let st = try { std.sys.Fs.stat(current)? } catch {
+            e => {
+                if e.kind == .NotFound { return }
+                fail problem("无法检查 $current")
+            }
+        }
+        if st.kind == .Symlink || (current != path && st.kind != .Dir) { fail problem("拒绝链接或异常路径：$current") }
+    }
+}
+
+priv fn operation(action: str, root: str, m: Asset, preview: bool) -> Operation needs { System } fails { Problem } {
+    check_target(m.path)?
+    let hub = "$root/huggingface/hub"
+    let op = Operation { id: m.id.clone(), path: m.path.clone(), storage: m.storage.clone(), sha256: m.sha256.clone(), argv: [] }
+    if m.storage == "hub" && m.path != hub_path(root,m.repo_id) { fail problem("Hub 路径与 repo_id 不一致") }
+    if action == "remove" || action == "cleanup" {
+        if !m.protection.is_empty() { fail problem("拒绝移除 ${m.id}：${std.text.join(m.protection,"、")}") }
+        op.reclaimable_bytes = m.reclaimable_bytes
+        if m.storage == "hub" {
+            op.argv = ["hf","cache","rm",m.revision.clone(),"--cache-dir",hub,if preview { "--dry-run" } else { "--yes" },"--json"]
+        } else { op.argv = ["unlink",m.path.clone()] }
+        return op
+    }
+    if action == "pull" {
+        if !pinned(m) || m.source != "https://huggingface.co/${m.repo_id}" { fail problem("需要固定 repo_id 和 40 位 revision") }
+        if m.state != "missing" || exists(m.path) { fail problem("目标已存在，请先 verify；不会覆盖或合并") }
+        op.argv = ["hf","download",m.repo_id.clone(),"--revision",m.revision.clone(),"--quiet"]
+        if m.storage == "hub" {
+            op.argv.push("--cache-dir"); op.argv.push(move hub)
+        } else {
+            if !safe_remote(m.filename) || !hex_id(m.sha256,64) || !weight(m.path) || m.path.ends_with(".incomplete") || shard(m.path).is_some() {
+                fail problem("独立文件需要 filename、SHA-256 与非分片权重目标")
+            }
+            op.argv.push(m.filename.clone())
+            op.argv.push("--local-dir"); op.argv.push("<staging>")
+        }
+        return op
+    }
+    if m.state != "present" { fail problem("模型缺失或不完整：${m.id}") }
+    if m.storage == "hub" {
+        if !pinned(m) || m.source != "https://huggingface.co/${m.repo_id}" {
+            fail problem("未固定 Hub 来源或 revision，不能验证")
+        }
+        op.argv = ["hf","cache","verify",m.repo_id.clone(),"--revision",m.revision.clone(),
+            "--cache-dir",hub,"--fail-on-missing-files","--json"]
+    } else {
+        if !hex_id(m.sha256,64) || !m.shards.is_empty() || m.files != 1 { fail problem("没有独立文件的可信 SHA-256，不能确认完整性") }
+        op.argv = ["sha256sum","--",m.path.clone()]
+    }
+    op
+}
+
+priv fn verify_file(m: Asset, path: str) -> std.sys.Stat needs { System } fails { Problem } {
+    check_target(path)?
+    let before = std.sys.Fs.stat(path) ?? fail problem("文件不存在：$path")
+    if before.kind != .File || (m.expected_bytes > 0 && before.len != m.expected_bytes) { fail problem("文件类型或大小不符：$path") }
+    let output = checked_command(["sha256sum","--",path.clone()],86400)?
+    if !output.starts_with("${m.sha256}  ") { fail problem("SHA-256 不匹配：$path") }
+    let after = std.sys.Fs.stat(path) ?? fail problem("文件消失：$path")
+    if before != after { fail problem("校验期间文件发生变化：$path") }
+    after
+}
+
+// Publish only a verified file, on the same filesystem and without replacement.
+priv fn pull_file(m: Asset, op: Operation) needs { System } fails { Problem } {
+    let parent = std.path.parent(m.path) ?? fail problem("无目标目录")
+    std.sys.Fs.make_dir_all(parent) ?? fail problem("无法创建：$parent")
+    check_target(parent)?
+    let stage = std.r#test.TempDir.new_in(parent,"aictl") ?? fail problem("无法创建临时目录")
+    defer stage.close_quiet()
+    let argv = op.argv.clone()
+    let last = argv.len()-1
+    argv[last] = stage.path().clone()
+    let _ = checked_command(argv,86400)?
+    let source = std.path.join(stage.path(),m.filename)
+    let _ = verify_file(m,source)?
+    check_target(m.path)?
+    std.os.link(source,m.path) ?? fail problem("无法发布，目标已存在或不可写：${m.path}")
+}
+
+priv fn perform(action: str, op: Operation, m: Asset) needs { System } fails { Problem } {
+    if op.argv[0] == "hf" { expect_hf()? }
+    if m.storage == "hub" {
+        if action == "remove" || action == "cleanup" {
+            if find_model(inventory()?,m.id)? != m { fail problem("缓存或引用已变化：${m.id}") }
+            check_target(m.path)?
+        }
+        let output = checked_command(op.argv,86400)?
+        if action == "verify" {
+            let result = std.json.Value.parse(output) ?? fail problem("hf 未返回校验结果")
+            if (field(result,"checked").as_u64() ?? 0) == 0 { fail problem("hf 未验证任何文件") }
+        }
+        let snapshot = "${m.path}/snapshots/${m.revision}"
+        if action == "pull" && !exists(snapshot) { fail problem("下载后缺少固定快照：$snapshot") }
+        if (action == "remove" || action == "cleanup") && exists(snapshot) { fail problem("快照未移除：$snapshot") }
+    } else if action == "pull" { pull_file(m,op)? }
+    else {
+        let verified = verify_file(m,m.path)?
+        if action != "verify" {
+            // Verification can take minutes. Re-evaluate references after it.
+            if find_model(inventory()?,m.id)? != m { fail problem("资产或依赖已变化：${m.id}") }
+            check_target(m.path)?
+            let st = std.sys.Fs.stat(m.path) ?? fail problem("文件已变化")
+            if st != verified || st.nlink != 1 { fail problem("文件或硬链接状态已变化") }
+            std.sys.Fs.remove(m.path) ?? fail problem("无法移除：${m.path}")
+        }
+    }
+}
+
+priv fn manage_models(a: Args, inv: Inventory) -> u8 needs { System } fails { Problem } {
+    let destructive = a.action == "remove" || a.action == "cleanup"
+    let preview = a.dry || (destructive && !a.yes)
+    let result = PlanResult { action: a.action.clone(), dry_run: preview }
+    let root = inv.summary.root.clone()
+    if a.action == "cleanup" {
+        for m in inv.assets {
+            if !m.protection.is_empty() { result.protected += 1; continue }
+            result.operations.push(operation(a.action,root,m,preview)?)
+            result.reclaimable_bytes += m.reclaimable_bytes
+        }
+    } else {
+        let m = find_model(inv,a.target)?
+        let op = operation(a.action,root,m,preview)?
+        result.reclaimable_bytes = op.reclaimable_bytes
+        result.operations.push(move op)
+    }
+    if !preview && !result.operations.is_empty() {
+        if a.action == "pull" && !exists(root) { std.sys.Fs.make_dir_all(root) ?? fail problem("无法创建模型根目录") }
+        // Serialize writers without creating a lock file in the model tree.
+        let fd = lock_directory(root)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for op in result.operations {
+            let m = find_model(inv,op.id)?
+            if a.action == "pull" {
+                let latest = find_model(inventory()?,op.id)?
+                if latest.state != "missing" || exists(m.path) || latest.path != m.path ||
+                    latest.repo_id != m.repo_id || latest.revision != m.revision ||
+                    latest.filename != m.filename || latest.sha256 != m.sha256 {
+                    fail problem("下载目标或来源已变化：${op.id}")
+                }
+            }
+            perform(a.action,op,m)?
+        }
+    }
+    if a.json { print_line(std.json.encode(result))? }
+    else {
+        let label = if preview { "预览" } else { "完成" }
+        let summary = if destructive { " · ${gib(result.reclaimable_bytes)} 可回收" } else { "" }
+        print_line("$label · ${a.action} · ${result.operations.len()} 项$summary")?
+        if a.action == "cleanup" { print_line("受保护 ${result.protected} 项；用 model why ID 查看原因")? }
+        for op in result.operations {
+            print_line("${op.id}  ${op.path}")?
+            if preview { print_line("  ${std.json.encode(op.argv)}")? }
+        }
+        if destructive && preview && !result.operations.is_empty() { print_line("核对后加 --yes 执行")? }
+    }
+    0
+}

@@ -1,0 +1,182 @@
+namespace aictl
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Manifest { schema_version: u64, models: Vec<Declaration> }
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Declaration {
+    id: str, path: str, repo_id: str = "", revision: str = "",
+    filename: str = "", sha256: str = "", size_bytes: u64 = 0,
+    required_by: Option<Vec<str>> = .None, keep: bool = true,
+}
+
+@derive(Eq, std.Json)
+priv struct Asset {
+    id: str, path: str, storage: str, origin: str,
+    repo_id: str = "", revision: str = "", filename: str = "", sha256: str = "",
+    source: str = "", size_bytes: u64 = 0, expected_bytes: u64 = 0,
+    allocated_bytes: u64 = 0, exclusive_bytes: u64 = 0, reclaimable_bytes: u64 = 0,
+    pool_bytes: u64 = 0, shared_with: Vec<str> = [],
+    files: u64 = 0, shared_files: u64 = 0, revisions: Vec<str> = [],
+    shards: Vec<str> = [], missing_shards: Vec<str> = [],
+    state: str = "missing", keep: bool = true, references_known: bool = false,
+    required_by: Vec<str> = [], protection: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct InventorySummary {
+    root: str, manifest: str,
+    declared: u64 = 0, discovered: u64 = 0, missing: u64 = 0, incomplete: u64 = 0,
+    files: u64 = 0, inodes: u64 = 0, logical_bytes: u64 = 0,
+    allocated_bytes: u64 = 0, exclusive_bytes: u64 = 0, shared_bytes: u64 = 0,
+    reclaimable_bytes: u64 = 0, warnings: Vec<str> = [],
+}
+priv struct Inventory { summary: InventorySummary, assets: Vec<Asset> = [] }
+priv struct DiskFile { path: str, key: str, links: u64, bytes: u64, allocated: u64 }
+priv struct CacheLink { path: str, destination: str }
+priv struct Reference { path: str, owner: str }
+priv struct Scan {
+    files: Vec<DiskFile> = [], refs: Vec<Reference> = [], dirs: Vec<str> = [],
+    links: Vec<CacheLink> = [], warnings: Vec<str> = [], scripts: Vec<str> = [],
+}
+
+priv fn under(path: str, dir: str) -> bool { path == dir || path.starts_with("$dir/") }
+priv fn absolute(path: str) -> bool {
+    path.starts_with("/") && path != "/" && std.path.normalize(path) == path && !path.contains("\0")
+}
+priv fn model_path(root: str, path: str) -> str fails { Problem } {
+    let full = std.path.join(root, path)
+    if absolute(full) {
+        for folder in ["audio","comfyui","gguf","huggingface"] {
+            if full.starts_with("$root/$folder/") { return full }
+        }
+    }
+    fail problem("模型路径必须位于四个模型目录内：$path")
+}
+priv fn hub_path(root: str, repo: str) -> str {
+    "$root/huggingface/hub/models--${repo.replace("/","--")}"
+}
+priv fn asset_for(root: str, id: str, path: str) -> Asset fails { Problem } {
+    if id.trim() == "" || id.starts_with("-") { fail problem("无效模型 ID：$id") }
+    let full = model_path(root, path)?
+    let storage = if full.starts_with("$root/huggingface/hub/") { "hub" } else { "local" }
+    Asset { id: id.clone(), path: full, origin: "discovered", storage }
+}
+
+priv fn register(mut inv: Inventory, move asset: Asset) fails { Problem } {
+    for other in inv.assets {
+        if other.id == asset.id || under(asset.path,other.path) || under(other.path,asset.path) {
+            fail problem("模型 ID 或路径冲突：${asset.id} / ${other.id}")
+        }
+    }
+    inv.assets.push(move asset)
+}
+
+priv fn declarations(home: str) -> Inventory needs { System } fails { Problem } {
+    let root = env("AICTL_MODELS_ROOT", "$home/models")
+    let xdg = env("XDG_CONFIG_HOME", "$home/.config")
+    if !absolute(root) || !absolute(xdg) { fail problem("模型与配置目录需要规范绝对路径") }
+    let path = "$xdg/aictl/models.json"
+    let inv = Inventory { summary: InventorySummary { root: root.clone(), manifest: path.clone() } }
+    if exists(path) {
+        let doc = std.json.decode<Manifest>(read(path)?) ?? fail problem("无法解析 $path，请检查字段与类型")
+        if doc.schema_version != 1 { fail problem("不支持的 models.json 版本") }
+        inv.summary.declared = doc.models.len()
+        for row in doc.models {
+            let m = asset_for(root, row.id, row.path)?
+            m.origin = "declared"
+            m.keep = row.keep
+            m.references_known = row.required_by.is_some()
+            m.required_by = row.required_by.clone().unwrap_or([])
+            m.repo_id = row.repo_id.clone()
+            m.revision = row.revision.clone()
+            m.filename = row.filename.clone()
+            m.sha256 = row.sha256.clone()
+            m.expected_bytes = row.size_bytes
+            if m.repo_id != "" { m.source = "https://huggingface.co/${m.repo_id}" }
+            if m.storage == "hub" && (m.path != hub_path(root,m.repo_id) || m.filename != "" || m.sha256 != "") {
+                fail problem("Hub 声明必须指向 repo_id 对应的仓库根，不能使用独立文件字段：${m.id}")
+            }
+            register(mut inv, move m)?
+        }
+    }
+    inv
+}
+
+priv fn disk_file(path: str) -> DiskFile needs { std.os.Libc } fails { Problem } {
+    let st = std.os.lstat(path) ?? fail problem("无法读取文件元数据：$path")
+    let key = "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}"
+    DiskFile { path: path.clone(), key, links: std.sys.stat_nlink(st),
+        bytes: std.sys.stat_size(st).to_u64(), allocated: std.sys.stat_blocks(st).to_u64() * 512 }
+}
+
+// Do not follow directory links or count the same blob for each snapshot.
+priv fn walk(mut scan: Scan, base: str, aliases: bool) needs { System } fails { Problem } {
+    let _ = try { std.sys.Fs.stat(base)? } catch {
+        e => { if e.kind == .NotFound { return }; fail problem("无法读取：$base") },
+    }
+    let pending: Vec<str> = [base.clone()]
+    while !pending.is_empty() {
+        let path = pending.pop() ?? break
+        let stat = std.sys.Fs.stat(path) ?? fail problem("无法读取：$path")
+        if stat.kind == .Symlink {
+            let dest = std.sys.Fs.resolve(path) ?? {
+                scan.warnings.push("断开的链接：$path")
+                continue
+            }
+            if !aliases && path.contains("/huggingface/hub/models--") {
+                scan.links.push(CacheLink { path: path.clone(), destination: dest.clone() })
+                if !under(dest, "$base/hub") {
+                    scan.warnings.push("Hub 链接越界：$path")
+                }
+            } else {
+                let owner = if aliases { "ComfyUI: $path" } else { "link: $path" }
+                scan.refs.push(Reference { path: dest.clone(), owner })
+            }
+            continue
+        }
+        if stat.kind == .Dir {
+            if !aliases { scan.dirs.push(path.clone()) }
+            let children = std.sys.Fs.list(path) ?? fail problem("无法扫描：$path")
+            for entry in children {
+                if !aliases || entry.kind != .File { pending.push("$path/${entry.name}") }
+            }
+        } else if !aliases && stat.kind == .File {
+            scan.files.push(disk_file(path)?)
+        }
+    }
+}
+
+priv fn add_unique(mut values: Vec<str>, value: str) {
+    if !values.contains(value) { values.push(value.clone()) }
+}
+
+priv fn weight(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    for ext in [".gguf",".safetensors",".pt",".pth",".ckpt",".onnx",".bin",".ggml",".incomplete"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv struct Shard { prefix: str, suffix: str, count: u64 }
+priv fn shard(path: str) -> Option<Shard> {
+    let ext = std.path.extension(path) ?? return .None
+    let pos = path.len() - ext.len() - 1
+    if pos < 15 { return .None }
+    let start = pos - 15
+    if path.byte(start) != 45 || path.byte(start+6) != 45 || path.byte(start+7) != 111 ||
+        path.byte(start+8) != 102 || path.byte(start+9) != 45 { return .None }
+    for i in start+1..pos {
+        if (i < start+6 || i >= start+10) && !std.text.is_ascii_digit(path.byte(i)) { return .None }
+    }
+    let count = std.num.parse_u64(path[start+10..pos]) ?? 0
+    let index = std.num.parse_u64(path[start+1..start+6]) ?? 0
+    if index == 0 || index > count || count > 4096 { return .None }
+    .Some(Shard { prefix: path[0..start+1].clone(), suffix: path[start+6..path.len()].clone(), count })
+}
+priv fn shard_path(group: Shard, index: u64) -> str {
+    let n = "00000$index"
+    "${group.prefix}${n[n.len()-5..n.len()]}${group.suffix}"
+}

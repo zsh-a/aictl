@@ -1,4 +1,7 @@
-namespace gpuctl
+namespace aictl
+
+// Wire identifier shared with ComfyUI. Changing it would double-queue submissions.
+priv fn lease_prefix() -> str needs { std.sys.Env } fails { Problem } { "gpuctl:h3:${port()?}:" }
 
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 priv fn sleep(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
@@ -116,10 +119,10 @@ priv fn await_grant(owner: str, watcher: std.sys.SignalWatcher, deadline: u64) n
 priv enum Phase { Waiting, Submitting, Rejected, Monitoring }
 
 priv fn execute(a: Args) -> u8 needs { Host } fails { Problem } {
-    let direct = a.op == "submit"
-    let data = if direct { workflow(a.arg)? } else { std.json.Value.Null }
+    let direct = a.action == "submit"
+    let data = if direct { workflow(a.target)? } else { std.json.Value.Null }
     let id = uuid()?
-    let owner = "gpuctl:h3:${port()?}:$id"
+    let owner = "${lease_prefix()?}$id"
     let deadline = now() + a.seconds * 1000
     let _ = usage(snapshot()?)?
     let _ = queue_ids(get("/queue")?)?
@@ -164,7 +167,7 @@ priv fn execute(a: Args) -> u8 needs { Host } fails { Problem } {
     } catch {
         e => {
             if phase == .Waiting || phase == .Rejected { release(owner)?; fail e }
-            fail Problem { message: "${e.message}。请运行 gpuctl recover $id，不要重复提交", code: e.code }
+            fail Problem { message: "${e.message}。请运行 aictl gpu recover $id，不要重复提交", code: e.code }
         }
     }
 }
@@ -175,7 +178,7 @@ priv struct Recovery {
     @std.Json(omit_empty) error: Option<str> = .None
 }
 priv fn recover(a: Args) -> u8 needs { Host } fails { Problem } {
-    let prefix = "gpuctl:h3:${port()?}:"
+    let prefix = lease_prefix()?
     let s = snapshot()?
     let rows: Vec<Recovery> = []
     let code: u8 = 0
@@ -183,7 +186,7 @@ priv fn recover(a: Args) -> u8 needs { Host } fails { Problem } {
         let owner = hold.owner.clone()
         if !owner.starts_with(prefix) { continue }
         let id = owner[prefix.len()..owner.len()].clone()
-        if !valid_id(id) || (a.arg != "" && a.arg != id) { continue }
+        if !valid_id(id) || (a.target != "" && a.target != id) { continue }
         let row = try {
             let state = if hold.lease.is_none() { State.Queued } else {
                 let (job,_) = inspect(id)?
@@ -197,7 +200,7 @@ priv fn recover(a: Args) -> u8 needs { Host } fails { Problem } {
         if row.state != "success" { code = 1 }
         rows.push(move row)
     }
-    if rows.is_empty() && a.arg != "" { fail problem("没有匹配的本地租约：${a.arg}") }
+    if rows.is_empty() && a.target != "" { fail problem("没有匹配的本地租约：${a.target}") }
     if a.json { print_line(std.json.encode(rows))? }
     else if rows.is_empty() { print_line("没有待恢复的任务")? }
     else {

@@ -1,10 +1,10 @@
-namespace gpuctl
+namespace aictl
 
 priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
 priv fn string(v: std.json.Value, key: str) -> str { field(v,key).as_str() ?? "" }
 
 priv fn port() -> str needs { std.sys.Env } fails { Problem } {
-    let p = std.sys.Env.var("GPUCTL_COMFY_PORT") ?? "8188"
+    let p = std.sys.Env.var("AICTL_COMFY_PORT") ?? "8188"
     if !digits(p) || p.starts_with("0") || (std.num.parse_u64(p) ?? 0) > 65535 { fail problem("ComfyUI 端口无效") }
     p
 }
@@ -55,14 +55,14 @@ priv fn inspect(id: str) -> (State, std.json.Value) needs { Host } fails { Probl
     (result(id,entry,queue),entry)
 }
 priv fn workflow(path: str) -> std.json.Value needs { Host } fails { Problem } {
-    if path == "" { fail problem("用法：gpuctl submit workflow-api.json") }
+    if path == "" { fail problem("用法：aictl gpu submit workflow-api.json") }
     let raw = if path == "-" {
         let b = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? fail problem("读取 stdin 失败")
         b.to_str() ?? fail problem("工作流不是 UTF-8")
     } else { read(path)? }
     let data = std.json.Value.parse(raw) ?? fail problem("工作流 JSON 无效")
     if !data.is_object() { fail problem("工作流必须是 JSON 对象") }
-    if data.get_view("prompt_id").is_some() { fail problem("新任务由 gpuctl 分配 ID；已有任务请用 recover") }
+    if data.get_view("prompt_id").is_some() { fail problem("新任务由 aictl 分配 ID；已有任务请用 aictl gpu recover") }
     let graph = data.get_view("prompt") ?? data
     let err = "需要 ComfyUI API 格式的工作流 JSON（不是 UI 工作流）"
     let .Object { values, .. } = graph else { fail problem(err) }

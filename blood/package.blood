@@ -1,9 +1,9 @@
 Package {
-    name: "gpuctl"
+    name: "aictl"
     version: "0.1.0"
     toolchain: "0.0.25"
     ffi: Ffi { symbols: ["gp_exec"], linux: Link { c_sources: ["linux.c"] } }
-    entry: "gpuctl.main"
+    entry: "aictl.main"
     deps: [
         Dep { name: "toml", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

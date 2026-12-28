@@ -1,19 +1,49 @@
-namespace gpuctl
+namespace aictl
 
 @derive(cli.Command)
-@cli.Command(name: "gpuctl")
+@cli.Command(name: "aictl")
 priv struct Options {
     @cli.Command(positional) words: Vec<str>,
-    json: bool,
+    json: bool, dry_run: bool, yes: bool,
     @cli.Command(last_wins) profile: Option<str>,
     @cli.Command(long: "class", last_wins) priority: Option<str>,
     @cli.Command(last_wins) vram: Option<str>,
     @cli.Command(last_wins) timeout: Option<str>,
     @cli.Command(last_wins) only: Option<str>,
-    dry_run: bool,
 }
 
-// Never interpret options belonging to the scheduled program.
+priv struct Args {
+    domain: str, action: str = "", target: str = "",
+    json: bool = false, dry: bool = false, yes: bool = false,
+    only: Option<str> = .None, command: Vec<str> = [],
+    profile: str = "batch", priority: str = "batch", vram: str = "all", seconds: u64 = 7200,
+}
+
+priv fn validate_action(domain: str, action: str, count: u64) -> bool {
+    match domain {
+        "status" | "doctor" => count == 1,
+        "agent" => count == 2 && has(["install","uninstall","status"],action),
+        "service" => match action {
+            "list" | "models" => count == 2,
+            "start" | "stop" => count == 3,
+            _ => false,
+        },
+        "gpu" => match action {
+            "status" | "queue" | "doctor" | "free" | "run" => count == 2,
+            "submit" => count == 3,
+            "recover" => count == 2 || count == 3,
+            _ => false,
+        },
+        "model" => match action {
+            "info" | "why" | "pull" | "verify" | "remove" => count == 3,
+            "list" | "disk" | "doctor" | "cleanup" => count == 2,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Parse the control arguments exactly once. All tokens after -- belong to the child.
 priv fn parse(args: Vec<str>) -> Args fails { Problem } {
     let split = args.len()
     for i in 0..args.len() {
@@ -22,38 +52,48 @@ priv fn parse(args: Vec<str>) -> Args fails { Problem } {
     let own = args.slice(0, split)
     let opts = try { cli.parse<Options>(own)? } catch {
         e => {
-            if e.kind is .Help { return Args { op: if own.contains("agents") { "agents-help" } else { "help" } } }
-            if e.kind is .Error(err) {
-                match err {
-                    .MissingValue { flag, .. } => fail problem("$flag 需要参数"),
-                    .UnknownFlag { flag, .. } | .UnexpectedValue { flag, .. } => fail problem("未知选项：$flag"),
-                    _ => fail problem("参数无效，见 gpuctl --help"),
+            if e.kind is .Help {
+                for token in own {
+                    if !token.starts_with("-") { return Args { domain: "help", action: token.clone() } }
                 }
+                return Args { domain: "help" }
             }
-            fail problem("未知选项，见 gpuctl --help")
+            if e.kind is .Error(err) {
+                if err is .MissingValue { flag, .. } { fail problem("$flag 需要参数") }
+                if err is .UnknownFlag { flag, .. } { fail problem("未知选项：$flag") }
+            }
+            fail problem("参数无效，见 aictl --help")
         }
     }
-    let op = opts.words.get_cloned(0) ?? ""
-    if op == "" { return Args { op: "help" } }
-    if op == "agents" && opts.words.len() == 1 { return Args { op: "agents-help" } }
-    let limit: u64 = if has(["agents", "submit", "recover"], op) { 2 } else { 1 }
-    if opts.words.len() > limit || (split < args.len() && op != "run") { fail problem("多余参数，见 gpuctl --help") }
+    let domain = opts.words.get_cloned(0) ?? return Args { domain: "help" }
+    let action = opts.words.get_cloned(1) ?? ""
+    let target = opts.words.get_cloned(2) ?? ""
+    if opts.words.len() == 1 && has(["gpu","agent","service","model"],domain) {
+        return Args { domain: "help", action: domain }
+    }
+    if !validate_action(domain,action,opts.words.len()) || (opts.words.len() == 3 && target == "") {
+        fail problem(help(domain))
+    }
+    let run = action == "run"
     let profile = opts.profile.clone().unwrap_or("batch")
-    let h3 = op == "run" && profile == "h3"
-    if op != "agents" && opts.only.is_some() { fail problem("$op 不支持 --only") }
-    if op != "agents" && opts.dry_run { fail problem("$op 不支持 --dry-run") }
-    if op != "run" && opts.profile.is_some() { fail problem("$op 不支持 --profile") }
-    if op == "run" && opts.json { fail problem("run 不支持 --json") }
-    if op != "run" && op != "submit" && opts.priority.is_some() { fail problem("$op 不支持 --class") }
-    if (op != "run" || h3) && opts.vram.is_some() { fail problem("$op 不支持 --vram") }
-    if op != "submit" && !h3 && opts.timeout.is_some() { fail problem("$op 不支持 --timeout") }
+    let h3 = run && profile == "h3"
+    let dry_allowed = has(["install","uninstall","start","stop","pull","verify","remove","cleanup"],action)
+    if !run && split < args.len() { fail problem("仅 gpu run 支持 --") }
+    if !run && opts.profile.is_some() { fail problem("$domain $action 不支持 --profile") }
+    if run && opts.json { fail problem("gpu run 不支持 --json") }
+    if !run && action != "submit" && opts.priority.is_some() { fail problem("$domain $action 不支持 --class") }
+    if (!run || h3) && opts.vram.is_some() { fail problem("$domain $action 不支持 --vram") }
+    if action != "submit" && !h3 && opts.timeout.is_some() { fail problem("$domain $action 不支持 --timeout") }
+    if domain != "agent" && opts.only.is_some() { fail problem("仅 agent 支持 --only") }
+    if opts.dry_run && !dry_allowed { fail problem("该操作不支持 --dry-run") }
+    if opts.yes && !has(["remove","cleanup"],action) { fail problem("该操作不支持 --yes") }
     let seconds = std.num.parse_u64(opts.timeout ?? "7200") ?? 0
     if seconds == 0 || seconds > 9007199254740991 { fail problem("--timeout 需要正整数秒") }
     let priority = opts.priority.clone().unwrap_or("")
-    if priority == "" { priority = if has(["audio","qwen"], profile) { "interactive" } else { "batch" } }
+    if priority == "" { priority = if has(["audio","qwen"],profile) { "interactive" } else { "batch" } }
     Args {
-        op, arg: opts.words.get_cloned(1) ?? "", json: opts.json,
-        profile, priority, seconds, vram: opts.vram.clone().unwrap_or("all"), only: opts.only, dry: opts.dry_run,
+        domain, action, target, json: opts.json, dry: opts.dry_run, yes: opts.yes,
+        profile, priority, seconds, vram: opts.vram.clone().unwrap_or("all"), only: opts.only,
         command: if split < args.len() { args.slice(split + 1, args.len()) } else { [] },
     }
 }

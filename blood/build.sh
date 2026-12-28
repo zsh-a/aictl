@@ -17,11 +17,11 @@ if test "${1:-}" = test; then
     "$compiler" lint
     "$compiler" test
 fi
-"$compiler" build --release -o ../dist/gpuctl
-ln -sfn gpuctl ../dist/gpuctl-blood
+"$compiler" build --release -o ../dist/aictl
 
 if test "${1:-}" = test; then
     export PATH="$original_path"
     python3 ../tests/agents.py
     python3 ../tests/blood.py
+    python3 ../tests/aictl.py
 fi

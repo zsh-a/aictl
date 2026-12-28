@@ -1,8 +1,8 @@
-namespace gpuctl
+namespace aictl
 
 test "directory lock conflicts with util-linux flock" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("gpuctl-lock")?
+        let dir = std.r#test.TempDir.with_prefix("aictl-lock")?
         defer dir.close_quiet()
         let fd = lock_directory(dir.path())?
         let cmd = std.sys.argv_command(["flock","-n",dir.path().clone(),"true"])
@@ -18,7 +18,7 @@ test "directory lock conflicts with util-linux flock" {
 
 test "intervening file edit rolls back earlier changes" {
     provide { std.sys.Host, std.os.Libc } {
-        let dir = std.r#test.TempDir.with_prefix("gpuctl-edit")?
+        let dir = std.r#test.TempDir.with_prefix("aictl-edit")?
         defer dir.close_quiet()
         let one = "${dir.path()}/rule"
         let two = "${dir.path()}/other"

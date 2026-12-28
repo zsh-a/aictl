@@ -1,4 +1,4 @@
-namespace gpuctl
+namespace aictl
 
 priv fn interrupted(watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals } fails { Problem } {
     std.sys.Signals.try_recv(watcher) ?? fail problem("无法读取中断信号")
@@ -9,10 +9,10 @@ priv fn submit_child(argv: Vec<str>, id: str, watcher: std.sys.SignalWatcher, de
     let cmd = std.sys.argv_command(argv)
     let entries: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
-        if key != "GPUCTL_PROMPT_ID" && key != "GPUCTL_COMFY_URL" { entries.push("$key=$value") }
+        if key != "AICTL_PROMPT_ID" && key != "AICTL_COMFY_URL" { entries.push("$key=$value") }
     }
-    entries.push("GPUCTL_PROMPT_ID=$id")
-    entries.push("GPUCTL_COMFY_URL=${endpoint()?}")
+    entries.push("AICTL_PROMPT_ID=$id")
+    entries.push("AICTL_COMFY_URL=${endpoint()?}")
     cmd.env = .Some(entries)
     let options = std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
@@ -47,4 +47,20 @@ priv fn submit_child(argv: Vec<str>, id: str, watcher: std.sys.SignalWatcher, de
         .Signal(number) => 128 + number,
         .Unknown => 1,
     }
+}
+
+priv fn command_output(argv: Vec<str>, seconds: i64) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.timeout_ns = std.time.seconds(seconds).ns.to_u64()
+    std.sys.Process.run_status(cmd) ?? fail problem("${argv[0]} 无法启动或超时")
+}
+
+priv fn checked_command(argv: Vec<str>, seconds: i64) -> str needs { std.sys.Process } fails { Problem } {
+    let out = command_output(argv, seconds)?
+    if out.status != .Code(0) {
+        let message = if out.stderr == "" { out.stdout.trim() } else { out.stderr.trim() }
+        fail problem("${argv[0]} 执行失败：$message")
+    }
+    out.stdout.trim()
 }

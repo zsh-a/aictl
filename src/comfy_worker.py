@@ -44,7 +44,7 @@ class ScheduledQueue(execution.PromptQueue):
     native: str | None = None
 
     def put(self, item):
-        # Keep native validation, IDs and acknowledgements. A gpuctl submit
+        # Keep native validation, IDs and acknowledgements. An aictl submission
         # requires an empty queue until it has verified /history and /free.
         try:
             data = status()
@@ -57,7 +57,7 @@ class ScheduledQueue(execution.PromptQueue):
             if not owner.startswith(prefix) or not granted(data, owner):
                 continue
             if owner != prefix + item[1]:
-                raise web.HTTPConflict(text="gpuctl submission in progress; retry when it finishes")
+                raise web.HTTPConflict(text="aictl submission in progress; retry when it finishes")
             if self.get_tasks_remaining():
                 raise web.HTTPBadRequest(content_type="application/json",
                     text=json.dumps({"error": {"message": "ComfyUI queue is busy"}}))

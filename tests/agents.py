@@ -5,8 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
-BIN = Path(__file__).resolve().parents[1] / 'dist/gpuctl'
-RULE = '## GPU\nUse gpuctl.'
+BIN = Path(__file__).resolve().parents[1] / 'dist/aictl'
+RULE = '## GPU\nUse aictl.'
 
 
 class AgentTests(unittest.TestCase):
@@ -16,9 +16,9 @@ class AgentTests(unittest.TestCase):
         self.home = Path(temp.name)
         self.repo = self.home / 'repo'
         self.rule = self.put('repo/config/instruction.md', RULE + '\n')
-        self.skill = self.put('repo/skills/gpuctl/SKILL.md', '---\nname: gpuctl\ndescription: example\n---\n')
-        self.shared = self.home / '.agents/skills/gpuctl'
-        self.personal = self.home / '.claude/skills/gpuctl'
+        self.skill = self.put('repo/skills/aictl/SKILL.md', '---\nname: aictl\ndescription: example\n---\n')
+        self.shared = self.home / '.agents/skills/aictl'
+        self.personal = self.home / '.claude/skills/aictl'
         self.codex = self.home / '.codex/AGENTS.md'
 
     def put(self, name, text):
@@ -28,8 +28,8 @@ class AgentTests(unittest.TestCase):
         return path
 
     def cli(self, *args, code=0):
-        result = subprocess.run([BIN, 'agents', *args, '--json'], cwd=self.home,
-                                env=dict(HOME=self.home, PATH=self.home / 'bin', GPUCTL_ROOT=self.repo),
+        result = subprocess.run([BIN, 'agent', *args, '--json'], cwd=self.home,
+                                env=dict(HOME=self.home, PATH=self.home / 'bin', AICTL_ROOT=self.repo),
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
         return json.loads(result.stdout)
@@ -54,7 +54,7 @@ class AgentTests(unittest.TestCase):
         self.put('.codex/AGENTS.md', 'fallback')
         only = ('--only', 'codex')
         self.cli('install', *only)
-        self.assertIn(b'<!-- gpuctl:start -->\r\n## GPU\r\n', override.read_bytes())
+        self.assertIn(b'<!-- aictl:start -->\r\n## GPU\r\n', override.read_bytes())
         self.rule.write_text('## GPU\nNew policy\n')
         self.assertEqual(self.cli('status', *only, code=1)[0]['rules'], 'outdated')
         self.assertEqual(len(self.cli('install', *only)['files']), 1)
@@ -67,11 +67,15 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.codex.read_text(), 'fallback')
         self.assertEqual(self.cli('uninstall', *only)['files'], [])
 
-    def test_shared_skill_and_legacy_adoption(self):
-        override = self.put('.codex/AGENTS.override.md', f'# Before\n\n{RULE}\n\n# After\n')
-        claude = self.put('.claude/rules/gpu.md', RULE + '\n')
-        self.put('.gemini/GEMINI.md', RULE + '\n')
-        self.assertEqual(self.cli('uninstall')['files'], [])
+    def test_unmanaged_rule_is_never_adopted(self):
+        path = self.put('.codex/AGENTS.override.md', RULE + '\n')
+        self.cli('install', '--only', 'codex', code=1)
+        self.assertEqual(path.read_text(), RULE + '\n')
+
+    def test_shared_skill_and_selective_uninstall(self):
+        original = '# Before\n\n# After\n'
+        override = self.put('.codex/AGENTS.override.md', original)
+        claude = self.home / '.claude/rules/aictl.md'
         self.cli('install', '--only', 'codex,claude,gemini')
         self.assertEqual(self.personal.resolve(), self.skill.parent)
         self.assertEqual(claude.resolve(), self.rule)
@@ -85,8 +89,8 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(self.skill.exists())
 
     def test_conflicts_never_partially_write(self):
-        block = '<!-- gpuctl:start -->\ntext\n<!-- gpuctl:end -->\n'
-        for text in ('<!-- gpuctl:start -->\nuser data', block * 2):
+        block = '<!-- aictl:start -->\ntext\n<!-- aictl:end -->\n'
+        for text in ('<!-- aictl:start -->\nuser data', block * 2):
             path = self.put('.gemini/GEMINI.md', text)
             self.cli('install', '--only', 'codex,gemini', code=1)
             self.cli('uninstall', '--only', 'gemini', code=1)
