@@ -1,0 +1,210 @@
+namespace gpuctl
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+priv fn sleep(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+priv fn uuid() -> str needs { std.sys.Random } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail problem("无法生成 UUID")
+    id.text()
+}
+
+priv fn valid_id(id: str) -> bool {
+    let parsed = std.Uuid.parse(id) ?? return false
+    parsed.text() == id
+}
+
+priv fn granted(s: Snapshot, owner: str) -> Option<bool> fails { Problem } {
+    for hold in s.holds {
+        if hold.owner != owner { continue }
+        let .Some(id) = hold.lease else { return .Some(false) }
+        for lease in s.leases {
+            if id != "" && lease.id == id && lease.name == owner { return .Some(true) }
+        }
+        fail problem("租约状态不一致：$owner")
+    }
+    .None
+}
+
+priv fn release(owner: str) needs { Host } fails { Problem } {
+    let _ = gpuq(["release","--owner",owner.clone()])?
+}
+priv fn unload() -> u64 needs { Host } fails { Problem } {
+    let limit = config()?.baseline_mib
+    idle()?
+    let (status,_) = request("${endpoint()?}/free",r#"{"unload_models":true,"free_memory":true}"#,30000)?
+    if status < 200 || status >= 300 { fail problem("ComfyUI /free: HTTP $status") }
+    let end = now() + 30000
+    while now() < end {
+        sleep(500)
+        let used = usage(snapshot()?)?
+        if used < limit { idle()?; return used }
+    }
+    fail problem("显存仍未降至 $limit MiB 以下，请检查 gpuq status 和配置的空闲基线")
+}
+
+priv fn lock_directory(dir: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let err = "无法获取清理锁"
+    let fd = std.sys.Fs.open(dir, .Read) ?? fail problem(err)
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let deadline = now() + 35000
+    loop {
+        try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch {
+            e => if e.kind != .WouldBlock || now() >= deadline { fail problem(err) },
+        }
+        sleep(100)
+    }
+    move fd
+}
+
+// Serialize cleanup across processes and re-read ownership under the lock.
+priv fn clean(owner: str) -> u64 needs { Host } fails { Problem } {
+    let root = env("XDG_STATE_HOME","${env("HOME","")}/.local/state")
+    let dir = "$root/gpuctl"
+    std.sys.Fs.make_dir_all(root) ?? fail problem("无法创建 $root")
+    if !exists(dir) { std.sys.Fs.create_dir_mode(dir,448) ?? { if !exists(dir) { fail problem("无法创建 $dir") } } }
+    let fd = lock_directory(dir)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let s = snapshot()?
+    if owner == "" {
+        let _ = usage(s)?
+        if !s.leases.is_empty() || !s.queue.is_empty() || !s.holds.is_empty() {
+            fail problem("GPU 正在使用或排队，请先检查 status")
+        }
+    } else {
+        let .Some(ready) = granted(s,owner)? else { return 0 }
+        if !ready { fail problem("租约未获批") }
+    }
+    let used = unload()?
+    if owner != "" { release(owner)? }
+    used
+}
+
+priv fn check_wait(watcher: std.sys.SignalWatcher, deadline: u64) needs { Host } fails { Problem } {
+    if interrupted(watcher)?.is_some() { fail problem("已停止等待") }
+    if now() >= deadline { fail problem("等待超时") }
+}
+
+priv fn await_grant(owner: str, watcher: std.sys.SignalWatcher, deadline: u64) needs { Host } fails { Problem } {
+    let announced = false
+    loop {
+        check_wait(watcher, deadline)?
+        let s = snapshot()?
+        // At handoff a hold can name a lease absent from this snapshot.
+        // Recheck once before submission; never combine evidence across reads.
+        let approval = granted(s, owner) ?? {
+            sleep(100)
+            check_wait(watcher, deadline)?
+            s = snapshot()?
+            granted(s, owner)?
+        }
+        let approved = approval ?? fail problem("gpuq 中不存在 $owner")
+        if approved { let _ = usage(s)?; break }
+        if !announced {
+            let reason = "GPU 排队中"
+            for q in s.queue {
+                if q.name == owner { reason = q.why.clone(); break }
+            }
+            std.sys.Stdio.eprintln(reason)
+            announced = true
+        }
+        sleep(1000)
+    }
+    idle()?
+    check_wait(watcher, deadline)?
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Waiting, Submitting, Rejected, Monitoring }
+
+priv fn execute(a: Args) -> u8 needs { Host } fails { Problem } {
+    let direct = a.op == "submit"
+    let data = if direct { workflow(a.arg)? } else { std.json.Value.Null }
+    let id = uuid()?
+    let owner = "gpuctl:h3:${port()?}:$id"
+    let deadline = now() + a.seconds * 1000
+    let _ = usage(snapshot()?)?
+    let _ = queue_ids(get("/queue")?)?
+    let _ = config()?.baseline_mib
+    let watcher = std.sys.Signals.open([.Int, .Term]) ?? fail problem("无法监听中断信号")
+    defer { let _ = try watcher.close() }
+    std.sys.Stdio.eprintln("等待 GPU · $id")
+    let phase = Phase.Waiting
+    try {
+        let _ = gpuq(["hold","--until-release","--name",owner.clone(),"--class",a.priority.clone(),"--vram","all"])?
+        await_grant(owner, watcher, deadline)?
+        // A lost response may hide an accepted job. Never retry or release on ambiguity.
+        phase = .Submitting
+        if direct {
+            if post(id,data)? is .Some(reason) { phase = .Rejected; fail problem(reason) }
+        } else {
+            let code = submit_child(a.command, id, watcher, deadline)?
+            if code != 0 { fail Problem { message: "提交进程退出码 $code", code } }
+        }
+        phase = .Monitoring
+        std.sys.Stdio.eprintln("等待 ComfyUI · $id")
+        loop {
+            check_wait(watcher, deadline)?
+            let (state,entry) = inspect(id)?
+            if state == .Unknown { fail problem("任务未出现在队列或历史中") }
+            if terminal(state) {
+                let _ = clean(owner)?
+                let line = "${label(state)} · $id"
+                if !direct { std.sys.Stdio.eprintln(line) }
+                else if !a.json { print_line("$line\n${endpoint()?}/history/$id")? }
+                else {
+                    let obj = std.json.object()
+                    obj.push("id",.Str(id.clone()))
+                    obj.push("state",.Str(label(state)))
+                    if state == .Success && entry.get_view("outputs").is_some() { obj.push("outputs",field(entry,"outputs")) }
+                    print_line(obj.finish().encode())?
+                }
+                return if state == .Error { 1 } else { 0 }
+            }
+            sleep(1500)
+        }
+    } catch {
+        e => {
+            if phase == .Waiting || phase == .Rejected { release(owner)?; fail e }
+            fail Problem { message: "${e.message}。请运行 gpuctl recover $id，不要重复提交", code: e.code }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Recovery {
+    id: str, state: str, released: bool,
+    @std.Json(omit_empty) error: Option<str> = .None
+}
+priv fn recover(a: Args) -> u8 needs { Host } fails { Problem } {
+    let prefix = "gpuctl:h3:${port()?}:"
+    let s = snapshot()?
+    let rows: Vec<Recovery> = []
+    let code: u8 = 0
+    for hold in s.holds {
+        let owner = hold.owner.clone()
+        if !owner.starts_with(prefix) { continue }
+        let id = owner[prefix.len()..owner.len()].clone()
+        if !valid_id(id) || (a.arg != "" && a.arg != id) { continue }
+        let row = try {
+            let state = if hold.lease.is_none() { State.Queued } else {
+                let (job,_) = inspect(id)?
+                job
+            }
+            if terminal(state) { let _ = clean(owner)? }
+            Recovery { id: id.clone(), state: label(state), released: terminal(state) }
+        } catch {
+            e => Recovery { id: id.clone(), state: "unknown", released: false, error: .Some("Error: ${e.message}") }
+        }
+        if row.state != "success" { code = 1 }
+        rows.push(move row)
+    }
+    if rows.is_empty() && a.arg != "" { fail problem("没有匹配的本地租约：${a.arg}") }
+    if a.json { print_line(std.json.encode(rows))? }
+    else if rows.is_empty() { print_line("没有待恢复的任务")? }
+    else {
+        for row in rows {
+            let action = if row.released { "已释放" } else { "保留" }
+            print_line("${row.id}  ${row.state}  $action ${row.error ?? ""}".trim())?
+        }
+    }
+    code
+}

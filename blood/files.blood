@@ -1,0 +1,137 @@
+namespace gpuctl
+
+@derive(Eq)
+priv struct File { path: str, kind: str = "missing", value: str = "", mode: u32 = 384 }
+priv struct Plan { state: str, install: Option<File> = .None, uninstall: Option<File> = .None }
+priv struct Change { before: File, after: File }
+
+priv fn file_at(path: str) -> File needs { System } fails { Problem } {
+    let info = try { std.sys.Fs.stat(path)? } catch {
+        e => {
+            if e.kind == .NotFound { return File { path: path.clone() } }
+            fail problem("无法检查：$path")
+        }
+    }
+    let f = File { path: path.clone(), mode: (info.mode & 511).to_u32(), kind: "other" }
+    if info.kind == .Symlink {
+        f.kind = "link"
+        f.value = std.sys.Fs.read_link(path) ?? fail problem("无法读取链接：$path")
+    } else if info.kind == .File && info.nlink == 1 {
+        f.kind = "file"
+        f.value = read(path)?
+    }
+    f
+}
+priv fn changed(f: File, kind: str, value: str) -> Option<File> {
+    .Some(File { path: f.path.clone(), kind: kind.clone(), value: value.clone(), mode: f.mode })
+}
+priv fn linked(f: File, target: str) -> Plan {
+    if f.kind == "missing" { return Plan { state: "missing", install: changed(f,"link",target) } }
+    let dir = std.path.parent(f.path) ?? ""
+    if f.kind == "link" && std.path.normalize(std.path.join(dir,f.value)) == target {
+        return Plan { state: "ready", uninstall: changed(f,"missing","") }
+    }
+    Plan { state: "conflict" }
+}
+priv fn markers(text: str) -> u64 {
+    let parts = std.text.ascii_lower_str(text).split("<!--")
+    let n: u64 = 0
+    for i in 1..parts.len() { if parts[i].trim().starts_with("gpuctl:") { n += 1 } }
+    n
+}
+priv fn newline_size(text: str) -> u64 {
+    if text.starts_with("\r\n") { 2 } else if text.starts_with("\n") { 1 } else { 0 }
+}
+priv fn markdown(f: File, instruction: str) -> Plan {
+    let conflict = Plan { state: "conflict" }
+    if f.kind != "file" && f.kind != "missing" { return conflict }
+    let text = f.value.clone()
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let rule = instruction.replace("\n",nl)
+    let start = "<!-- gpuctl:start -->"
+    let end = "<!-- gpuctl:end -->"
+    let block = "$start$nl$rule$nl$end"
+    let count = markers(text)
+    if count != 0 {
+        let i = text.find(start) ?? return conflict
+        let j = text.find(end) ?? return conflict
+        if count != 2 || j <= i || (i > 0 && text.byte(i-1) != 10) || text.byte(j-1) != 10 { return conflict }
+        if newline_size(text[i+start.len()..text.len()]) == 0 { return conflict }
+        let tail = text[j+end.len()..text.len()]
+        let skip = newline_size(tail)
+        if skip == 0 && !tail.is_empty() { return conflict }
+        let before = text[0..i]
+        let after = tail[skip..tail.len()]
+        let next = "$before$block$nl$after"
+        let trim = after.is_empty() || (before.ends_with("$nl$nl") && after.starts_with(nl))
+        let cut: u64 = if !trim || i == 0 { 0 } else if before.ends_with("\r\n") { 2 } else { 1 }
+        let rest = "${before[0..i-cut]}$after"
+        let remove = if i == 0 && after.is_empty() { changed(f,"missing","") } else { changed(f,"file",rest) }
+        return Plan { state: if next == text { "ready" } else { "outdated" }, install: changed(f,"file",next), uninstall: remove }
+    }
+    let i = text.find(rule) ?? text.len()
+    if i < text.len() {
+        let before = text[0..i]
+        let after = text[i+rule.len()..text.len()]
+        if (i != 0 && !before.ends_with(nl)) || (!after.is_empty() && !after.starts_with(nl)) || after.contains(rule) { return conflict }
+        let suffix = if after.is_empty() { nl.clone() } else { after.clone() }
+        return Plan { state: "legacy", install: changed(f,"file","$before$block$suffix") }
+    }
+    for line in text.lines() { if line.trim() == "## GPU" { return conflict } }
+    let prefix = if f.kind == "missing" { "" } else { "$text$nl" }
+    Plan { state: "missing", install: changed(f,"file","$prefix$block$nl") }
+}
+// Never overwrite a concurrent creation. Restore the exact mode after writing,
+// even when the invoking agent has a restrictive umask.
+priv fn create_file(path: str, file: File) needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    let err = "无法创建：$path"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail problem(err)
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    let written = try {
+        std.sys.Fs.write_all(fd, file.value) ?? fail problem(err)
+        std.os.fchmod(fd.borrow().raw_fd(), file.mode) ?? fail problem("无法设置权限：$path")
+    }
+    std.sys.Fs.close(move fd) ?? fail problem(err)
+    written?
+}
+
+priv fn replace_file(before: File, after: File) needs { System } fails { Problem } {
+    let path = before.path.clone()
+    let current = file_at(path)?
+    if current.kind != before.kind || current.value != before.value || (current.kind == "file" && current.mode != before.mode) {
+        fail problem("配置已变化，请重新检查：$path")
+    }
+    let err = "无法更新：$path"
+    if after.kind == "missing" { return std.sys.Fs.remove(path) ?? fail problem(err) }
+    let dir = std.path.parent(path) ?? fail problem(err)
+    std.sys.Fs.make_dir_all(dir) ?? fail problem(err)
+    let temp = if before.kind == "missing" { path.clone() } else { "$path.gpuctl-${uuid()?}" }
+    if after.kind == "link" { std.sys.Fs.symlink(after.value,temp) ?? fail problem(err) }
+    else { create_file(temp, after)? }
+    if temp != path {
+        std.sys.Fs.rename(temp,path) ?? {
+            std.sys.Fs.remove(temp) ?? fail problem("无法清理：$temp")
+            fail problem(err)
+        }
+    }
+}
+priv fn apply(changes: Vec<Change>) needs { System } fails { Problem } {
+    for i in 0..changes.len() {
+        try { replace_file(changes[i].before,changes[i].after)? } catch {
+            e => {
+                let j = i
+                let msg = e.message.clone()
+                while j > 0 {
+                    j -= 1
+                    replace_file(changes[j].after,changes[j].before) ?? msg.push("；未能恢复：${changes[j].before.path}")
+                }
+                fail problem(msg)
+            }
+        }
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) ?? fail problem("无法读取：$path")
+}

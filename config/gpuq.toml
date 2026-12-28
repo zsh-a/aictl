@@ -1,0 +1,47 @@
+# gpuq 0.5 · 单卡。先把后端移到 18089 / 18003，客户端地址不变。
+[llm]
+backend = "none"
+
+[gpu]
+# 卸载模型后测量整卡基线，设为略高于稳定空闲值；不要计入驻留模型。
+whole_card_baseline_mib = 512
+
+[[service]]
+name = "audio-cpp"
+class = "interactive"
+vram = "all"
+idle_release_s = 30
+stop_on_release = true
+
+[service.control]
+kind = "http"
+health_url = "http://127.0.0.1:18089/health"
+unload_url = "http://127.0.0.1:18089/v1/tasks/unload_all_models"
+
+[service.gate]
+listen = "127.0.0.1:8089"
+backend = "http://127.0.0.1:18089"
+gpu_paths = [
+  "/v1/tasks/run", "/v1/tasks/batch", "/v1/tasks/stream",
+  "/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/alignments",
+  "/v1/batches/", "/v1/recipes/", "/v1/models/load",
+]
+
+[[service]]
+name = "seppia"
+class = "interactive"
+vram = "all"
+idle_release_s = 90
+stop_on_release = true
+
+[service.control]
+kind = "systemd"
+unit = "seppia.service"
+user = true
+health_url = "http://127.0.0.1:18003/v1/models"
+start_timeout_s = 180
+
+[service.gate]
+listen = "127.0.0.1:8003"
+backend = "http://127.0.0.1:18003"
+gpu_paths = ["/v1/"]

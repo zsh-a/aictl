@@ -1,0 +1,104 @@
+namespace gpuctl
+
+@derive(Copy, std.Json)
+priv struct Vram { used_mib: u64, total_mib: u64 }
+@derive(std.Json)
+priv struct Card { name: str, vram: Option<Vram>, vram_error: Option<str> = .None }
+@derive(std.Json)
+priv struct Hold { owner: str, lease: Option<str> }
+@derive(std.Json)
+priv struct Lease {
+    id: str, name: str, class: str = "", age_s: u64 = 0, vram: str = ""
+}
+@derive(std.Json)
+priv struct Waiting { name: str, class: str, wait_s: u64, why: str }
+@derive(std.Json)
+priv struct Snapshot {
+    schema: u64, cards: Vec<Card>, holds: Vec<Hold>, leases: Vec<Lease>, queue: Vec<Waiting>
+}
+
+priv fn digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+// Keep the wire data for --json, including fields unknown to this CLI.
+priv fn fetch_status() -> (Snapshot, str) needs { http.Client, std.sys.Env } fails { Problem } {
+    let api = env("GPUQ_API","127.0.0.1:9390")
+    let local = false
+    for prefix in ["127.0.0.1:", "localhost:", "[::1]:"] {
+        if api.starts_with(prefix) && digits(api[prefix.len()..api.len()]) { local = true }
+    }
+    if !local { fail problem("GPUQ_API 需要本机 host:port") }
+    let (status,raw) = request("http://$api/status","",3000)?
+    if status == 0 { fail problem("无法连接 gpuq ($api)，请确认 daemon 已启动") }
+    if status != 200 { fail problem("gpuq /status: HTTP $status") }
+    let err = "无法识别 gpuq 状态，需要 gpuq 0.5 的 schema 1"
+    let s = std.json.decode<Snapshot>(raw) ?? fail problem(err)
+    if s.schema != 1 { fail problem(err) }
+    (s, raw)
+}
+
+priv fn snapshot() -> Snapshot needs { http.Client, std.sys.Env } fails { Problem } {
+    let (s, _) = fetch_status()?
+    s
+}
+
+priv fn report(a: Args) needs { Host } fails { Problem } {
+    let (s, raw) = fetch_status()?
+    if a.json {
+        if a.op == "status" { return print_line(raw.trim())? }
+        let queue = std.json.Cursor.new(raw).field("queue") ?? fail problem("缺少 gpuq 队列")
+        let bytes = queue.raw() ?? fail problem("无法读取 gpuq 队列")
+        return print_line(std.text.from_utf8_slice(bytes) ?? fail problem("队列不是 UTF-8"))?
+    }
+    if a.op == "status" {
+        for card in s.cards {
+            let info = if card.vram is .Some(v) {
+                "${v.used_mib} / ${v.total_mib} MiB"
+            } else { card.vram_error ?? "显存未知" }
+            print_line("${card.name}  $info")?
+        }
+        print_line("运行 ${s.leases.len()} · 排队 ${s.queue.len()}")?
+        for l in s.leases {
+            print_line("运行  ${l.class} · ${l.name} · ${l.age_s}s  ${l.vram}")?
+        }
+    } else if s.queue.is_empty() { print_line("队列为空")? }
+    for q in s.queue {
+        print_line("等待  ${q.class} · ${q.name} · ${q.wait_s}s  ${q.why}")?
+    }
+}
+
+priv fn usage(s: Snapshot) -> u64 fails { Problem } {
+    let err = "需要可读取显存的单卡环境"
+    if s.cards.len() != 1 { fail problem(err) }
+    let .Some(vram) = s.cards[0].vram else { fail problem(err) }
+    if vram.used_mib > 9007199254740991 { fail problem(err) }
+    vram.used_mib
+}
+
+priv fn gpuq(args: Vec<str>) -> str needs { Host } fails { Problem } {
+    let cmd = std.sys.command("gpuq")
+    cmd.args = args.clone()
+    cmd.timeout_ns = std.time.seconds(15).ns.to_u64()
+    try { std.sys.Process.run(cmd)?.stdout.trim() } catch {
+        std.sys.Nonzero { output } => {
+            let msg = if output.stderr == "" { output.stdout.trim() } else { output.stderr.trim() }
+            fail problem(if msg == "" { "gpuq ${args[0]} 失败" } else { msg })
+        },
+        _ => fail problem("无法执行 gpuq 或执行超时"),
+    }
+}
+priv fn run(a: Args) -> u8 needs { Host } fails { Problem } {
+    if a.command.is_empty() { fail problem("用法：gpuctl run [选项] -- 命令 ...") }
+    if !has(["batch","audio","qwen","h3"],a.profile) { fail problem("未知 profile：${a.profile}") }
+    if a.profile == "h3" { return execute(a)? }
+    let _ = snapshot()?
+    let argv: Vec<str> = ["gpuq","run","--class",a.priority.clone(),"--vram",a.vram.clone(),"--"]
+    for arg in a.command { argv.push(arg.clone()) }
+    let bytes = std.bytes.Bytes.new()
+    for arg in argv { bytes.push_str(arg); bytes.push_byte(0) }
+    let _ = Linux.exec(bytes.view_of())
+    fail problem("无法执行 gpuq")
+}

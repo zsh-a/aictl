@@ -1,0 +1,157 @@
+namespace gpuctl
+
+priv struct Assets { instruction: str, skill: str, text: str }
+priv fn assets() -> Assets needs { System } fails { Problem } {
+    let exe = std.sys.Process.self_path() ?? fail problem("无法定位程序")
+    let bin = std.path.parent(exe) ?? ""
+    let base = std.path.parent(bin) ?? ""
+    let root = env("GPUCTL_ROOT",if bin.ends_with("/bin") { "$base/share/gpuctl" } else { base })
+    if !root.starts_with("/") { fail problem("GPUCTL_ROOT 需要绝对路径") }
+    let err = "未找到 Agent 资源：$root，请将 GPUCTL_ROOT 指向 gpuctl 仓库"
+    let instruction = std.sys.Fs.resolve("$root/config/instruction.md") ?? fail problem(err)
+    let skill = std.sys.Fs.resolve("$root/skills/gpuctl") ?? fail problem(err)
+    if !exists("$skill/SKILL.md") { fail problem(err) }
+    let text = read(instruction)?.trim().replace("\r\n","\n")
+    if text == "" || markers(text) > 0 { fail problem("规则内容无效：$instruction") }
+    Assets { instruction,skill,text }
+}
+priv fn installed(id: str, home: str) -> bool needs { System } {
+    if std.sys.which(id,.AllowScripts).is_some() { return true }
+    for dir in [".local/bin",".local/share/pnpm",".bun/bin",".opencode/bin"] {
+        if std.sys.which("$home/$dir/$id",.AllowScripts).is_some() { return true }
+    }
+    false
+}
+priv fn configured(key: str, fallback: str) -> str needs { std.sys.Env } fails { Problem } {
+    let dir = env(key,fallback)
+    if !dir.starts_with("/") { fail problem("Agent 配置目录需要绝对路径") }
+    std.path.normalize(dir)
+}
+priv fn rule_file(id: str, home: str, claude: str) -> File needs { System } fails { Problem } {
+    match id {
+        "codex" => {
+            let dir = configured("CODEX_HOME","$home/.codex")?
+            let f = file_at("$dir/AGENTS.override.md")?
+            if f.kind == "missing" || (f.kind == "file" && f.value.trim() == "") { return file_at("$dir/AGENTS.md")? }
+            f
+        },
+        "claude" => file_at("$claude/rules/gpu.md")?,
+        "gemini" => file_at("$home/.gemini/GEMINI.md")?,
+        _ => file_at("${configured("XDG_CONFIG_HOME","$home/.config")?}/opencode/AGENTS.md")?,
+    }
+}
+priv fn plan_rule(id: str, f: File, src: Assets) -> Plan {
+    if id != "claude" { return markdown(f,src.text) }
+    if f.kind == "file" && f.value.trim() == src.text {
+        return Plan { state: "legacy", install: changed(f,"link",src.instruction) }
+    }
+    linked(f,src.instruction)
+}
+priv fn schedule(mut changes: Vec<Change>, action: str, f: File, plan: Plan) fails { Problem } {
+    if plan.state == "conflict" { fail problem("配置冲突，未写入：${f.path}") }
+    if action == "install" && plan.state == "ready" { return }
+    let next = if action == "install" { plan.install.clone() } else { plan.uninstall.clone() }
+    if next is .Some(after) { changes.push(Change { before: f.clone(),after }) }
+}
+@derive(std.Json)
+priv struct AgentRow { id: str, name: str, installed: bool, rules: str, skill: str, state: str, path: str }
+@derive(std.Json)
+priv struct Edit { path: str, change: str, @std.Json(omit_empty) target: Option<str> = .None }
+@derive(std.Json)
+priv struct Edits { action: str, dryRun: bool, files: Vec<Edit> = [] }
+
+priv fn pad(value: str, width: u64) -> str {
+    let text = ""
+    std.text.push_pad_end(mut text, value, width, std.text.Char(32))
+    text
+}
+priv fn cell(state: str, value: str) -> str {
+    pad(if state == "not installed" { "—" } else if value == "ready" { "✓" } else { value.clone() },11)
+}
+priv fn agent_status(rows: Vec<AgentRow>, json: bool) -> u8 needs { System } fails { Problem } {
+    let code: u8 = 0
+    if json { print_line(std.json.encode(rows))? } else { print_line("Agent          Rules      Skill      Status")? }
+    for r in rows {
+        if r.state != "ready" && r.state != "not installed" { code = 1 }
+        if !json { print_line("${pad(r.name,15)}${cell(r.state,r.rules)}${cell(r.state,r.skill)}${r.state}")? }
+    }
+    code
+}
+priv fn show_edits(a: Args, changes: Vec<Change>) needs { System } fails { Problem } {
+    let edits = Edits { action: a.arg.clone(), dryRun: a.dry }
+    if !a.json {
+        let prefix = if a.dry { "预览 · " } else { "" }
+        let info = if changes.is_empty() { "无需变更" } else { "${changes.len()} 个文件" }
+        print_line("$prefix${a.arg} · $info")?
+    }
+    for c in changes {
+        let change = if c.after.kind == "missing" { "remove" } else if c.before.kind == "missing" { "create" } else { "update" }
+        let edit = Edit { path: c.before.path.clone(), change }
+        if c.after.kind == "link" { edit.target = .Some(c.after.value.clone()) }
+        if !a.json {
+            let suffix = if edit.target is .Some(t) { " → $t" } else { "" }
+            print_line("${pad(edit.change,7)} ${edit.path}$suffix")?
+        }
+        edits.files.push(move edit)
+    }
+    if a.json { print_line(std.json.encode(edits))? }
+}
+priv fn agents(a: Args) -> u8 needs { System } fails { Problem } {
+    let action = a.arg.clone()
+    if !has(["install","status","uninstall"],action) { fail problem(agents_help()) }
+    if action == "status" && a.dry { fail problem("status 不支持 --dry-run") }
+    let ids: Vec<str> = ["codex","claude","gemini","opencode"]
+    let names: Vec<str> = ["Codex","Claude Code","Gemini CLI","OpenCode"]
+    let only: Vec<str> = []
+    if a.only is .Some(value) {
+        for part in value.split(",") {
+            let id = part.trim()
+            if !ids.contains(id) { fail problem("无效的 Agent：$id，支持 ${std.text.join(ids,", ")}") }
+            only.push(move id)
+        }
+    }
+    let home = env("HOME","")
+    if !home.starts_with("/") { fail problem("HOME 需要绝对路径") }
+    let claude = configured("CLAUDE_CONFIG_DIR","$home/.claude")?
+    let src = assets()?
+    let shared = file_at("$home/.agents/skills/gpuctl")?
+    let personal = file_at("$claude/skills/gpuctl")?
+    let common = linked(shared,src.skill)
+    let private_link = linked(personal,shared.path)
+    let changes: Vec<Change> = []
+    let rows: Vec<AgentRow> = []
+    let needed = false
+    let removing = false
+    let retained = false
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let present = installed(id,home)
+        let selected = if a.only.is_some() { only.contains(id) } else { action != "install" || present }
+        if !selected && action != "uninstall" { continue }
+        let f = rule_file(id,home,claude)?
+        let rule = plan_rule(id,f,src)
+        if action == "status" {
+            let skill = if id == "claude" && private_link.state != "ready" { private_link.state.clone() } else { common.state.clone() }
+            let state = if !present && rule.state == "missing" { "not installed" }
+                else if skill == "conflict" || rule.state == "conflict" { "conflict" }
+                else if skill == "ready" && rule.state == "ready" { "ready" } else { "pending" }
+            rows.push(AgentRow { id, name: names[i].clone(), installed: present, rules: rule.state, skill, state, path: f.path })
+        } else if action == "install" {
+            needed = true
+            schedule(mut changes,action,f,rule)?
+            if id == "claude" { schedule(mut changes,action,personal,private_link)? }
+        } else if selected && rule.uninstall.is_some() {
+            removing = true
+            schedule(mut changes,action,f,rule)?
+            if id == "claude" && private_link.uninstall.is_some() { schedule(mut changes,action,personal,private_link)? }
+        } else {
+            if selected && rule.state == "conflict" { fail problem("配置冲突，未写入：${f.path}") }
+            if rule.state != "missing" || (id == "claude" && private_link.state == "ready") { retained = true }
+        }
+    }
+    if action == "status" { return agent_status(rows,a.json)? }
+    if needed || (removing && !retained && common.uninstall.is_some()) { schedule(mut changes,action,shared,common)? }
+    if !a.dry { apply(changes)? }
+    show_edits(a,changes)?
+    0
+}

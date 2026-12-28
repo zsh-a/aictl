@@ -1,0 +1,88 @@
+namespace gpuctl
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn string(v: std.json.Value, key: str) -> str { field(v,key).as_str() ?? "" }
+
+priv fn port() -> str needs { std.sys.Env } fails { Problem } {
+    let p = std.sys.Env.var("GPUCTL_COMFY_PORT") ?? "8188"
+    if !digits(p) || p.starts_with("0") || (std.num.parse_u64(p) ?? 0) > 65535 { fail problem("ComfyUI 端口无效") }
+    p
+}
+priv fn endpoint() -> str needs { std.sys.Env } fails { Problem } { "http://127.0.0.1:${port()?}" }
+priv fn get(path: str) -> std.json.Value needs { Host } fails { Problem } {
+    let (code,raw) = request("${endpoint()?}$path","",5000)?
+    if code < 200 || code >= 300 { fail problem("ComfyUI $path: HTTP $code") }
+    std.json.Value.parse(raw) ?? fail problem("ComfyUI $path: JSON 无效")
+}
+priv fn queue_ids(data: std.json.Value) -> Vec<str> fails { Problem } {
+    let ids: Vec<str> = []
+    for key in ["queue_running","queue_pending"] {
+        let .Some(.List(items)) = data.get_view(key) else { fail problem("无法确认 ComfyUI 队列") }
+        for i in 0..items.len() {
+            let value = items[i].at_view(1) ?? fail problem("队列缺少 prompt_id")
+            let id = value.as_str() ?? fail problem("队列缺少 prompt_id")
+            ids.push(move id)
+        }
+    }
+    ids
+}
+priv fn idle() needs { Host } fails { Problem } {
+    if !queue_ids(get("/queue")?)?.is_empty() { fail problem("ComfyUI 仍有任务") }
+}
+
+@derive(Eq, Copy)
+priv enum State { Queued, Running, Busy, Unknown, Success, Error }
+priv fn label(state: State) -> str {
+    match state {
+        .Queued => "queued", .Running => "running", .Busy => "busy",
+        .Unknown => "unknown", .Success => "success", .Error => "error",
+    }
+}
+priv fn terminal(state: State) -> bool { state == .Success || state == .Error }
+priv fn result(id: str, entry: std.json.Value, queue: Vec<str>) -> State {
+    if queue.contains(id) { return .Running }
+    let status = field(entry,"status")
+    if !status.is_object() { return .Unknown }
+    if !queue.is_empty() { return .Busy }
+    let state = string(status,"status_str")
+    if state == "error" { return .Error }
+    if state == "success" && field(status,"completed").as_bool() == .Some(true) { return .Success }
+    .Unknown
+}
+priv fn inspect(id: str) -> (State, std.json.Value) needs { Host } fails { Problem } {
+    let queue = queue_ids(get("/queue")?)?
+    let entry = field(get("/history/$id")?,id)
+    (result(id,entry,queue),entry)
+}
+priv fn workflow(path: str) -> std.json.Value needs { Host } fails { Problem } {
+    if path == "" { fail problem("用法：gpuctl submit workflow-api.json") }
+    let raw = if path == "-" {
+        let b = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? fail problem("读取 stdin 失败")
+        b.to_str() ?? fail problem("工作流不是 UTF-8")
+    } else { read(path)? }
+    let data = std.json.Value.parse(raw) ?? fail problem("工作流 JSON 无效")
+    if !data.is_object() { fail problem("工作流必须是 JSON 对象") }
+    if data.get_view("prompt_id").is_some() { fail problem("新任务由 gpuctl 分配 ID；已有任务请用 recover") }
+    let graph = data.get_view("prompt") ?? data
+    let err = "需要 ComfyUI API 格式的工作流 JSON（不是 UI 工作流）"
+    let .Object { values, .. } = graph else { fail problem(err) }
+    if values.len() == 0 { fail problem(err) }
+    for i in 0..values.len() { if !field(values[i],"class_type").is_str() { fail problem(err) } }
+    if data.get_view("prompt").is_some() { return data }
+    let obj = std.json.object()
+    obj.push("prompt",data)
+    obj.finish()
+}
+priv fn post(id: str, data: std.json.Value) -> Option<str> needs { Host } fails { Problem } {
+    let .Object { keys, values } = data else { fail problem("工作流必须是 JSON 对象") }
+    let obj = std.json.object()
+    obj.push("prompt_id", .Str(id.clone()))
+    for i in 0..keys.len() { obj.push(keys[i], values[i]) }
+    let body = obj.finish().encode()
+    let (status,response) = request("${endpoint()?}/prompt",body,30000)?
+    let reply = std.json.Value.parse(response) ?? .Null
+    let reason = string(field(reply,"error"),"message")
+    if status == 400 && reason != "" { return .Some(reason) }
+    if status < 200 || status >= 300 || string(reply,"prompt_id") != id { fail problem("ComfyUI 未确认原 ID (HTTP $status)") }
+    .None
+}

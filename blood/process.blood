@@ -1,0 +1,50 @@
+namespace gpuctl
+
+priv fn interrupted(watcher: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals } fails { Problem } {
+    std.sys.Signals.try_recv(watcher) ?? fail problem("无法读取中断信号")
+}
+
+// Only the submitter gets these variables. It must not replace the lease monitor.
+priv fn submit_child(argv: Vec<str>, id: str, watcher: std.sys.SignalWatcher, deadline: u64) -> u8 needs { System } fails { Problem } {
+    let cmd = std.sys.argv_command(argv)
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "GPUCTL_PROMPT_ID" && key != "GPUCTL_COMFY_URL" { entries.push("$key=$value") }
+    }
+    entries.push("GPUCTL_PROMPT_ID=$id")
+    entries.push("GPUCTL_COMFY_URL=${endpoint()?}")
+    cmd.env = .Some(entries)
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options) ?? fail Problem { message: "无法执行 ${argv[0]}", code: 127 }
+    let err = "无法等待提交进程"
+    let stopped = false
+    let result = try {
+        loop {
+            if (child.wait_within(std.time.millis(20).ns.to_u64()) ?? fail problem(err)).is_some() { break }
+            let signal = interrupted(watcher)?
+            if signal.is_some() || now() >= deadline {
+                stopped = true
+                let number = (signal ?? std.sys.Signal.Term).number()
+                try { std.sys.Process.kill(child.pid().to_u64(), number)? } catch {
+                    e => if e.code != std.os.ESRCH { fail problem("无法停止提交进程") },
+                }
+                if (child.wait_within(std.time.seconds(2).ns.to_u64()) ?? fail problem(err)).is_none() {
+                    fail Problem { message: "提交进程未响应终止信号", code: 137 }
+                }
+                break
+            }
+        }
+    }
+    if result is .Err(e) { child.abort(); fail e }
+    let exit = child.wait() ?? fail problem(err)
+    match exit {
+        // Reading signalfd consumed the interruption. A cooperative submitter
+        // may return zero, but the caller still asked us to stop monitoring.
+        .Code(0) if stopped => fail problem("已停止等待"),
+        .Code(code) => code,
+        .Signal(number) => 128 + number,
+        .Unknown => 1,
+    }
+}

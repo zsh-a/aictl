@@ -1,0 +1,59 @@
+namespace gpuctl
+
+@derive(cli.Command)
+@cli.Command(name: "gpuctl")
+priv struct Options {
+    @cli.Command(positional) words: Vec<str>,
+    json: bool,
+    @cli.Command(last_wins) profile: Option<str>,
+    @cli.Command(long: "class", last_wins) priority: Option<str>,
+    @cli.Command(last_wins) vram: Option<str>,
+    @cli.Command(last_wins) timeout: Option<str>,
+    @cli.Command(last_wins) only: Option<str>,
+    dry_run: bool,
+}
+
+// Never interpret options belonging to the scheduled program.
+priv fn parse(args: Vec<str>) -> Args fails { Problem } {
+    let split = args.len()
+    for i in 0..args.len() {
+        if args[i] == "--" { split = i; break }
+    }
+    let own = args.slice(0, split)
+    let opts = try { cli.parse<Options>(own)? } catch {
+        e => {
+            if e.kind is .Help { return Args { op: if own.contains("agents") { "agents-help" } else { "help" } } }
+            if e.kind is .Error(err) {
+                match err {
+                    .MissingValue { flag, .. } => fail problem("$flag 需要参数"),
+                    .UnknownFlag { flag, .. } | .UnexpectedValue { flag, .. } => fail problem("未知选项：$flag"),
+                    _ => fail problem("参数无效，见 gpuctl --help"),
+                }
+            }
+            fail problem("未知选项，见 gpuctl --help")
+        }
+    }
+    let op = opts.words.get_cloned(0) ?? ""
+    if op == "" { return Args { op: "help" } }
+    if op == "agents" && opts.words.len() == 1 { return Args { op: "agents-help" } }
+    let limit: u64 = if has(["agents", "submit", "recover"], op) { 2 } else { 1 }
+    if opts.words.len() > limit || (split < args.len() && op != "run") { fail problem("多余参数，见 gpuctl --help") }
+    let profile = opts.profile.clone().unwrap_or("batch")
+    let h3 = op == "run" && profile == "h3"
+    if op != "agents" && opts.only.is_some() { fail problem("$op 不支持 --only") }
+    if op != "agents" && opts.dry_run { fail problem("$op 不支持 --dry-run") }
+    if op != "run" && opts.profile.is_some() { fail problem("$op 不支持 --profile") }
+    if op == "run" && opts.json { fail problem("run 不支持 --json") }
+    if op != "run" && op != "submit" && opts.priority.is_some() { fail problem("$op 不支持 --class") }
+    if (op != "run" || h3) && opts.vram.is_some() { fail problem("$op 不支持 --vram") }
+    if op != "submit" && !h3 && opts.timeout.is_some() { fail problem("$op 不支持 --timeout") }
+    let seconds = std.num.parse_u64(opts.timeout ?? "7200") ?? 0
+    if seconds == 0 || seconds > 9007199254740991 { fail problem("--timeout 需要正整数秒") }
+    let priority = opts.priority.clone().unwrap_or("")
+    if priority == "" { priority = if has(["audio","qwen"], profile) { "interactive" } else { "batch" } }
+    Args {
+        op, arg: opts.words.get_cloned(1) ?? "", json: opts.json,
+        profile, priority, seconds, vram: opts.vram.clone().unwrap_or("all"), only: opts.only, dry: opts.dry_run,
+        command: if split < args.len() { args.slice(split + 1, args.len()) } else { [] },
+    }
+}

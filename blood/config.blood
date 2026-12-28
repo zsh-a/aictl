@@ -1,0 +1,37 @@
+namespace gpuctl
+
+priv struct Backend { name: str, url: str }
+priv struct Config { baseline_mib: u64 = 512, services: Vec<Backend> = [] }
+
+priv fn config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let system = "/etc/gpuq/config.toml"
+    let user = env("XDG_CONFIG_HOME", "${env("HOME","")}/.config")
+    env("GPUCTL_CONFIG", if exists(system) { system } else { "$user/gpuq/config.toml" })
+}
+
+priv fn parse_config(root: toml.Value) -> Config fails { Problem } {
+    let result = Config {}
+    if root.get("gpu") is .Some(gpu) {
+        let key = "whole_card_baseline_mib"
+        if gpu.get(key).is_some() {
+            let n = gpu.get_int(key) ?? 0
+            if n <= 0 || n > 9007199254740991 { fail problem("$key 必须是正整数") }
+            result.baseline_mib = n.to_u64()
+        }
+    }
+    for service in (root.get_array("service") ?? []) {
+        let name = service.get_str("name") ?? continue
+        if name != "audio-cpp" && name != "seppia" { continue }
+        let gate = service.get_table("gate") ?? continue
+        let url = gate.get_str("backend") ?? fail problem("$name 缺少本地 HTTP 后端地址")
+        result.services.push(Backend { name, url })
+    }
+    result
+}
+
+priv fn config() -> Config needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = config_path()
+    if !exists(path) && env("GPUCTL_CONFIG", "") == "" { return Config {} }
+    let root = toml.parse(read(path)?) ?? fail problem("TOML 配置无效：$path")
+    parse_config(root)?
+}

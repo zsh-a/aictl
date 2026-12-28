@@ -1,0 +1,6 @@
+# 仅调度显式申请的任务，不接管任何模型服务。
+[llm]
+backend = "none"
+
+[gpu]
+whole_card_baseline_mib = 512

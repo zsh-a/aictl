@@ -1,0 +1,89 @@
+namespace gpuctl
+
+priv extern service Linux {
+    fn exec(args: [u8]) -> i32 = "gp_exec";
+}
+
+priv bundle Host = { http.Client, System, Linux }
+priv bundle System = { std.os.Libc, std.sys.Random, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock }
+priv struct Problem { message: str, code: u8 = 1 }
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv fn request(url: str, body: str, timeout: u64) -> (i32, str) needs { http.Client } fails { Problem } {
+    let req = if body.is_empty() { http.ClientRequest.get(url) }
+        else { http.ClientRequest.post(url).with_json_body(body) }
+    let response = http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: timeout })
+        .with_max_response_bytes(128 * 1024 * 1024)) ?? return (0,"")
+    (response.status.to_i32(), response.text() ?? fail problem("响应不是 UTF-8"))
+}
+
+priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(key) ?? fallback.clone()
+}
+
+priv fn print_line(line: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out("$line\n") ?? fail problem("无法写入 stdout")
+}
+
+priv struct Args {
+    op: str = "", arg: str = "", command: Vec<str> = [], json: bool = false,
+    profile: str = "batch", priority: str = "", vram: str = "all",
+    seconds: u64 = 7200, only: Option<str> = .None, dry: bool = false
+}
+
+@derive(std.Json)
+priv struct Failure { error: str }
+@derive(Copy, std.Json)
+priv struct Freed { used_mib: u64 }
+
+priv fn dispatch(a: Args) -> u8 needs { Host } fails { Problem } {
+    match a.op {
+        "help" => print_line(help())?,
+        "agents-help" => print_line(agents_help())?,
+        "agents" => return agents(a)?,
+        "status" | "queue" => report(a)?,
+        "doctor" => return doctor(a)?,
+        "run" => return run(a)?,
+        "submit" => return execute(a)?,
+        "recover" => return recover(a)?,
+        "free" => {
+            let used = clean("")?
+            print_line(if a.json { std.json.encode(Freed { used_mib: used }) } else { "已清理 ComfyUI，整卡占用 $used MiB" })?
+        },
+        _ => fail problem("未知命令：${a.op}，见 gpuctl --help"),
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Linux, std.os.Libc, http.DnsLookup } {
+        let args = std.os.args()
+        try {
+            let a = parse(args)?
+            // Keep scheduling and signal handling single-threaded. Only probes need a pool.
+            if a.op == "services" || a.op == "models" {
+                provide { std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+                    services(a)?
+                    0
+                }
+            } else {
+                provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    dispatch(a)?
+                }
+            }
+        } catch {
+            e => {
+                for arg in args {
+                    if arg == "--" { break }
+                    if arg == "--json" {
+                        print_line(std.json.encode(Failure { error: e.message })) ?? return 1
+                        return e.code
+                    }
+                }
+                std.sys.Stdio.eprintln("gpuctl: ${e.message}")
+                e.code
+            }
+        }
+    }
+}
+priv fn has(options: [str], key: str) -> bool { for x in options { if x == key { return true } }; false }

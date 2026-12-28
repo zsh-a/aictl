@@ -1,0 +1,110 @@
+namespace gpuctl
+
+@derive(std.Json)
+priv struct Model {
+    id: str,
+    @std.Json(omit_empty) loaded: Option<bool> = .None
+}
+@derive(std.Json)
+priv struct Service { name: str, url: str, state: str, models: Vec<Model> = [] }
+
+@derive(std.Json)
+priv struct Catalog { data: Vec<Model> }
+@derive(std.Json)
+priv struct ModelRow { service: str, @std.Json(flatten) model: Model }
+
+priv fn probe_request(target: Backend) -> http.ClientRequest fails { Problem } {
+    let local = "http://127.0.0.1"
+    let url = target.url.clone()
+    if url != local {
+        let err = "${target.name} 需要本地 HTTP 后端地址"
+        if !url.starts_with("$local:") { fail problem(err) }
+        let p = url[local.len()+1..url.len()]
+        if !digits(p) || (std.num.parse_u64(p) ?? 0) > 65535 || p == "80" || (p.len() > 1 && p.starts_with("0")) { fail problem(err) }
+    }
+    let path = if target.name == "comfy" { "/queue" } else { "/v1/models" }
+    http.ClientRequest.get("$url$path")
+        .with_timeout(http.ClientTimeout { total_ms: 2500 })
+        .with_max_response_bytes(128 * 1024 * 1024)
+}
+
+priv fn probe_result(target: Backend, answer: Result<http.ClientResponse, http.ClientError>) -> Service fails { Problem } {
+    let row = Service { name: target.name.clone(), url: target.url.clone(), state: "offline" }
+    let .Ok(response) = answer else { return row }
+    if response.status < 200 || response.status >= 300 {
+        row.state = "HTTP ${response.status}"
+        return row
+    }
+    if target.name == "comfy" {
+        let data = response.json<std.json.Value>() ?? fail problem("comfy 返回的 JSON 无效")
+        row.state = if queue_ids(data)?.is_empty() { "idle" } else { "busy" }
+    } else {
+        let catalog = response.json<Catalog>() ?? fail problem("${target.name} 返回的模型列表无效")
+        row.models = catalog.data
+        row.state = "online"
+    }
+    row
+}
+
+priv fn services(a: Args) needs { Host } fails { Problem } {
+    let targets = config()?.services
+    targets.push(Backend { name: "comfy", url: endpoint()? })
+    let requests: Vec<http.ClientRequest> = []
+    for t in targets { requests.push(probe_request(t)?) }
+    let replies = http.Client.execute_all(requests, 3)
+    let rows: Vec<Service> = []
+    for i in 0..targets.len() { rows.push(probe_result(targets[i], replies[i])?) }
+    if a.op == "services" {
+        if a.json { return print_line(std.json.encode(rows))? }
+        for r in rows { print_line("${r.name}  ${r.state}  ${r.url}")? }
+        return
+    }
+    let models: Vec<ModelRow> = []
+    for r in rows {
+        for m in r.models { models.push(ModelRow { service: r.name.clone(), model: m.clone() }) }
+    }
+    if a.json { return print_line(std.json.encode(models))? }
+    if models.is_empty() { return print_line("没有在线后端返回模型，见 gpuctl services")? }
+    for row in models {
+        let suffix = if row.model.loaded == .Some(true) { "  · 已加载" } else { "" }
+        print_line("${row.service}  ${row.model.id}$suffix")?
+    }
+}
+
+@derive(std.Json)
+priv struct Check { name: str, ok: bool, info: str }
+priv fn diagnose(name: str) -> str needs { Host } fails { Problem } {
+    if name == "flock" { return std.sys.which("flock",.BinaryOnly) ?? fail problem("需要 util-linux 的 flock") }
+    if name == "gpuq" { return gpuq(["--version"])? }
+    if name == "配置" {
+        let path = config_path()
+        let args: Vec<str> = ["check-config","--strict"]
+        if env("GPUCTL_CONFIG","") != "" { args.push("-c"); args.push(path.clone()) }
+        let _ = gpuq(args)?
+        return if exists(path) { path } else { "gpuq 默认配置" }
+    }
+    let s = snapshot()?
+    let used = usage(s)?
+    let limit = config()?.baseline_mib
+    let info = "占用 $used MiB · 整卡申请要求空闲占用 < $limit MiB"
+    if s.leases.is_empty() && used >= limit { fail problem("$info。检查常驻模型及空闲基线") }
+    info
+}
+priv fn doctor(a: Args) -> u8 needs { Host } fails { Problem } {
+    let rows: Vec<Check> = []
+    let code: u8 = 0
+    for name in ["flock","gpuq","配置","调度器"] {
+        if name == "配置" && std.sys.which("gpuq",.BinaryOnly).is_none() { break }
+        let row = try { Check { name: name.clone(), ok: true, info: diagnose(name)? } } catch {
+            e => Check { name: name.clone(), ok: false, info: e.message }
+        }
+        if !row.ok { code = 1 }
+        if !a.json {
+            let mark = if row.ok { "✓" } else { "×" }
+            print_line("$mark $name  ${row.info}")?
+        }
+        rows.push(move row)
+    }
+    if a.json { print_line(std.json.encode(rows))? }
+    code
+}
