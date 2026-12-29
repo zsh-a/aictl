@@ -34,7 +34,7 @@ journalctl --user -u gpuq -u audio-cpp -u seppia -u comfyui -n 60
 - `gpuctl:h3:8188:<ID>` 来自 `aictl gpu submit`。提交端失联后运行 `aictl gpu recover <ID>`。此租约生效期间，并发的原生提交可能收到 HTTP 409，等当前任务结束后再提交。
 - `comfyui:8188:<ID>` 来自原生队列。取消等待中的任务用 ComfyUI 队列面板。服务意外退出时，先检查 `/queue`、`/history/<ID>`、产物及显存。只有确认原工作进程已退出且没有未完成任务，才可执行 `gpuq release --owner 'comfyui:8188:<ID>'`。历史缺失不代表任务没有执行。
 
-生效配置是 `~/.config/gpuq/config.toml`，整卡空闲阈值为 4864 MiB。常驻服务是用户级 `gpuq.service`、`audio-cpp.service` 和 `comfyui.service`；`seppia.service` 由 gpuq 启停。ComfyUI 0.46.0 通过虚拟环境运行 `~/.local/opt/gpuctl/comfy_worker.py`（[源码](../src/comfy_worker.py)）。适配器依赖原生队列的出队和清理顺序。升级 ComfyUI 后，用 `"$ops/check-queue.sh"` 在空闲时验证排队、取消、H3 空潜变量和租约释放。
+生效配置是 `~/.config/gpuq/config.toml`，整卡空闲阈值为 4864 MiB。常驻服务是用户级 `gpuq.service`、`audio-cpp.service` 和 `comfyui.service`；`seppia.service` 由 gpuq 启停，入口是 `~/.local/opt/aictl/services/seppia-backend`。ComfyUI 0.46.0 通过虚拟环境运行 `~/.local/opt/aictl/services/comfy_worker.py`（[源码](../src/comfy_worker.py)）。适配器依赖原生队列的出队和清理顺序。升级 ComfyUI 后，用 `"$ops/check-queue.sh"` 在空闲时验证排队、取消、H3 空潜变量和租约释放。
 
 ## 回滚到原有服务
 

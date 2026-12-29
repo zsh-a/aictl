@@ -33,7 +33,7 @@ aictl agent uninstall --only claude  # 只移除 Claude Code 的托管配置
 
 支持 `codex,claude,gemini,opencode`。默认安装会查找 PATH 和常用用户安装目录中的可执行文件；`--only codex,claude` 可指定范围或提前配置。卸载也支持 `--dry-run`，省略 `--only` 会清理所有托管配置，包括已移除 CLI 的配置。
 
-修改 [GPU 规则](config/instruction.md) 后再执行 `aictl agent install`。Codex 优先使用非空的 `AGENTS.override.md`，否则使用 `AGENTS.md`。Codex、Gemini CLI、OpenCode 只更新 `aictl:start` 和 `aictl:end` 之间的内容。Claude Code 的 `rules/aictl.md` 和共享 Skill 直接链接到仓库。不接管未标记的手写规则；遇到残缺标记或其他来源的同名链接会停止，先检查报错路径。
+更新已安装版本的 [GPU 规则](config/instruction.md) 后再执行 `aictl agent install`。Codex 优先使用非空的 `AGENTS.override.md`，否则使用 `AGENTS.md`。Codex、Gemini CLI、OpenCode 只更新 `aictl:start` 和 `aictl:end` 之间的内容。Claude Code 的 `rules/aictl.md` 和共享 Skill 链接到当前版本的资源目录。不接管未标记的手写规则；遇到残缺标记或其他来源的同名链接会停止，先检查报错路径。
 
 `status` 检查本地配置与链接；`pending` 表示需要同步，`conflict` 表示有冲突，两者均返回非零退出码。选择性卸载会保留其他 Agent 仍在用的共享 Skill。
 
@@ -123,13 +123,23 @@ sh blood/build.sh test    # check、lint、原生测试、构建、集成测试
 dist/aictl gpu doctor
 ```
 
-构建只生成 `dist/aictl`。安装到用户目录时，`~/.local/share/aictl` 应指向本仓库，以便 Agent 找到[规则](config/instruction.md)和[唯一主 Skill](skills/aictl/SKILL.md)。也可设置 `AICTL_ROOT` 为仓库绝对路径。首次安装时新建资源链接，后续只更新二进制：
+本地开发使用 `./dist/aictl`。正式安装将二进制、规则与 Skill 放在同一版本中，切换源码分支不会影响已安装版本。首次安装从构建完成的仓库根目录执行：
 
 ```sh
-mkdir -p ~/.local/bin ~/.local/share
-ln -sT "$PWD" ~/.local/share/aictl  # 仅首次执行
-install -m 700 dist/aictl ~/.local/bin/aictl.new &&
-  mv -f ~/.local/bin/aictl.new ~/.local/bin/aictl
+(
+  set -eu
+  base="$HOME/.local/opt/aictl"
+  release="$base/versions/0.1.0-$(git rev-parse --short HEAD)"
+  mkdir -p "$base/versions" "$HOME/.local/bin" "$HOME/.local/share"
+  mkdir "$release"
+  install -Dm700 dist/aictl "$release/dist/aictl"
+  cp -R config skills "$release/"
+  ln -sT "$release" "$base/current"
+  ln -sT "$base/current" "$HOME/.local/share/aictl"
+  ln -sT "$base/current/dist/aictl" "$HOME/.local/bin/aictl"
+)
 ```
+
+升级时为新构建选择独立版本目录。先用旧版预览 `aictl agent uninstall --dry-run`，确认范围后卸载托管规则，再切换 `current`，用新版 `aictl agent install` 恢复原客户端范围，运行 `aictl agent status` 核验。共享链接校验真实路径，只切换二进制会产生冲突。回退时按相同步骤切回旧目录。调试其他资源时可临时设置 `AICTL_ROOT` 为资源根目录的绝对路径。
 
 [命令解析](blood/cli.blood) 一次读取领域、操作和目标，`--` 后原样透传。普通前台任务通过 [execvp](blood/linux.c) 交给 gpuq。H3 在提交脚本退出后继续[监控租约](blood/lease.blood)。[服务探测](blood/report.blood)、[Agent 配置计划](blood/agents.blood)和[模型盘点](blood/discovery.blood)同时供汇总和各领域查询使用。
